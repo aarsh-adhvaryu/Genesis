@@ -2,8 +2,11 @@
 
 > Read this first every session. Full design specs: `GENESIS_Preparation_Roadmap_v2.md`
 > (authoritative reference) and `Project_GENESIS_Research_Proposal_v2.md` (the paper).
-> Detailed approved plan for the current stage:
-> `C:\Users\dnaad\.claude\plans\genesis-preparation-roadmap-v2-md-proje-delegated-dijkstra.md`.
+> **Current-stage plan (publication roadmap, audited 2026-07-08):**
+> `~/.claude/plans/go-through-the-project-precious-bengio.md` — full repo audit, venue call
+> (commit ICML 2027, ICLR 2027 as week-6-gated stretch; NeurIPS D&B / TMLR de-risk), the
+> "resource-rational search" reframing, and the 4-phase execution plan (env gaps -> PAIRED+PLR ->
+> Experiments A-E -> paper).
 
 ## What GENESIS is (one paragraph)
 A search-**algorithm-discovery** project. A PPO **controller** (not a player) orchestrates 13 atomic
@@ -75,9 +78,17 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   (pop random frontier cell). Agent does NOT move (sub-algorithmic atoms, so composition is needed —
   not "A* as one action"). P4 consumes `state.key`. obs gains `goal_found` flag. cost 3 each.
   Implemented now: P0,P1,P2,P3,P4,P5,P6,P7,P9,P12 (10/13). Slice 0.2%->94.3%. 36 tests.
-- **Resume here — remaining #2 primitives:** P8 sensor-burst (needs fog/partial-obs — a Dim-3 env
-  feature), P10 scout (multi-step sim), P11 commit (multi-step stored path; pairs with the frontier/
-  path). P10/P11 break the one-tick pattern. Then **#4 PAIRED** (Antagonist+Adversary, regret). 32x32.
+- [x] **Publication audit (2026-07-08):** full repo audit + tier-1 assessment done — see the plan
+  file in the header. Verdict: foundation solid (~35% of paper system); blocking gaps = PAIRED,
+  topology diversity (Exp C untestable with one topology type), experiment infra (logging/mining/
+  baselines/checkpoints/seeds). Key reframe: sell "resource-rational search (compose vs select)",
+  not "machine discovers algorithm". `bench.py` benchmarks the OLD 4-action motor — fix before
+  quoting throughput.
+- **Resume here — execute the publication plan, Phase A** (weeks 1-3): topology generators
+  (rooms/corridors/maze + `gen_params` vector), fog + occupancy obs + P8, P10/P11 multi-step,
+  obs/PPO hygiene (primitive-history, 128 hidden, LR anneal, value clip, obs norm, lambda_budget>0),
+  instrumentation (checkpointing, wandb, primitive-call logging, multi-seed runner). Then Phase B:
+  DR baseline -> PAIRED + Robust PLR -> week-6 go/no-go gate (ICLR sprint vs ICML pace).
 
 ## Stage 1 build order (one unit at a time; math first, then code; confirm each before next)
 1. **Scaffold** `~/Genesis`: `pyproject.toml` (py3.12, ruff/pytest), `.gitignore` (.venv, __pycache__,
