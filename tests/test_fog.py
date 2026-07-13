@@ -89,7 +89,7 @@ def test_p8_is_noop_on_known_when_fog_off():
 def test_obs_occupancy_marks_unknown_and_reports_frac_known():
     s = jax.jit(E.reset, static_argnums=1)(jax.random.PRNGKey(5), FOG)
     o = np.asarray(jax.jit(E.obs, static_argnums=1)(s, FOG))
-    frac_known = o[-2]
+    frac_known = o[-4]                                     # tail: frac_known, goal_known, scout×2
     assert 0.0 < frac_known < 1.0                         # partial knowledge under fog
     # the occupancy crop block contains at least one unknown (-1) cell near the fogged start
     K2, M2 = FOG.obs_patch**2, FOG.occ_crop**2

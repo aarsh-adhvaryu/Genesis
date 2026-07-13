@@ -95,8 +95,8 @@ def reset(key: jax.Array, cfg: EnvConfig) -> SearchState:
 
 def obs_size(cfg: EnvConfig) -> int:
     """Obs length: pos(2)+rel_goal(2)+KxK patch+budget(1)+memory(3)+goal_found(1)
-    + MxM occupancy crop + frac_known(1) + goal_known(1)."""
-    return 4 + cfg.obs_patch * cfg.obs_patch + 1 + 3 + 1 + cfg.occ_crop * cfg.occ_crop + 2
+    + MxM occupancy crop + frac_known(1) + goal_known(1) + scout_reached(1) + scout_dist(1)."""
+    return 4 + cfg.obs_patch * cfg.obs_patch + 1 + 3 + 1 + cfg.occ_crop * cfg.occ_crop + 2 + 2
 
 
 def obs(state: SearchState, cfg: EnvConfig) -> jax.Array:
@@ -138,5 +138,7 @@ def obs(state: SearchState, cfg: EnvConfig) -> jax.Array:
     occ = lax.dynamic_slice(occ_pad, (ar, ac), (M, M))
     frac_known = jnp.array([state.known.mean()], dtype=jnp.float32)
     goal_known = jnp.array([state.known[gr, gc]], dtype=jnp.float32)
+    # P10 Scout Fork lookahead summary: did a virtual greedy walk reach the goal, and how close.
+    scout = jnp.array([state.scout_reached, state.scout_dist], dtype=jnp.float32)
     return jnp.concatenate([pos_norm, rel_goal, patch.reshape(-1), budget, mem_feat,
-                            jnp.array([goal_found]), occ.reshape(-1), frac_known, goal_known])
+                            jnp.array([goal_found]), occ.reshape(-1), frac_known, goal_known, scout])

@@ -350,6 +350,8 @@ def _finish(key: jax.Array, walls: jax.Array, cfg: EnvConfig) -> SearchState:
         visited=jnp.zeros((H, W), dtype=bool),
         g_cost=jnp.full((H, W), jnp.inf, dtype=jnp.float32).at[agent_pos[0], agent_pos[1]].set(0.0),
         known=known,
+        scout_reached=jnp.bool_(False),      # no scout run yet
+        scout_dist=jnp.float32(1.0),         # uninformative until P10 is called
         step_count=jnp.int32(0),
         done=jnp.bool_(False),
         key=key,

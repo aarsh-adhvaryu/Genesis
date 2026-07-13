@@ -12,15 +12,16 @@ Energy cost model (roadmap §3 table + §4 dynamic costs):
 Budget masking forbids unaffordable or not-yet-implemented primitives; P0 (Idle, cost 0) is always
 legal so a valid action always exists.
 
-Implemented: P0 Idle, P1 Motor, P2 Wall-follow, P3 A*-expand, P4 RRT-frontier, P5 Gradient,
-P6/P7/P9 memory, P8 Sensor Burst (fog reveal), P12 Subgoal. Still masked off: P10 Scout Fork,
-P11 Commit Path (the multi-step primitives) — declared for a stable 13-wide head, added next.
+All 13 primitives implemented: P0 Idle, P1 Motor, P2 Wall-follow, P3 A*-expand, P4 RRT-frontier,
+P5 Gradient, P6/P7 memory write/read, P8 Sensor Burst (fog reveal), P9 Backtrack, P10 Scout Fork
+(virtual lookahead), P11 Commit Path (multi-step g-descent), P12 Subgoal.
 """
 
 from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+from jax import lax
 
 from genesis.config import EnvConfig
 from genesis.env import DELTAS, WALL, _dest_cell
@@ -36,12 +37,13 @@ PRIMITIVE_COST = jnp.array(
 )
 # which primitives move the agent into a grid cell (pay the dynamic traversal multiplier)
 _IS_MOVE = jnp.array([0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0], dtype=bool)
-# which are implemented right now (others are masked out of the action distribution)
-IMPLEMENTED = jnp.array([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1], dtype=bool)  # +P3,P4,P8
+# all 13 primitives implemented (P10 Scout + P11 Commit complete the set)
+IMPLEMENTED = jnp.array([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], dtype=bool)
 
 P0_IDLE, P1_MOTOR, P2_WALLFOLLOW = 0, 1, 2
 P3_EXPAND, P4_FRONTIER, P5_GRADIENT = 3, 4, 5
-P6_WRITE, P7_READ, P8_SENSOR, P9_BACKTRACK, P12_SUBGOAL = 6, 7, 8, 9, 12
+P6_WRITE, P7_READ, P8_SENSOR, P9_BACKTRACK = 6, 7, 8, 9
+P10_SCOUT, P11_COMMIT, P12_SUBGOAL = 10, 11, 12
 
 # Right-hand-rule turn tables, indexed by heading (0=up,1=down,2=left,3=right).
 # A right turn (clockwise on screen) cycles up->right->down->left->up.
@@ -78,6 +80,19 @@ def _wall_follow(state: SearchState, cfg: EnvConfig):
     return cand[chosen], is_free.any()
 
 
+def _search_passable(state: SearchState) -> jax.Array:
+    """(H,W) bool — cells the ABSTRACT SEARCH may plan through (Option C + optimistic freespace).
+
+        search_passable(c) = ¬( known[c] ∧ grid[c]==WALL )
+
+    A cell blocks search only if it is BOTH known AND a wall; undiscovered cells are assumed
+    walkable (the 'freespace assumption' — plan the best hopeful route, discover real walls on
+    arrival, re-plan). Fog off => known all-True => reduces to grid!=WALL (unchanged). Used by the
+    search primitives (P3/P4/P10/P11); the reactive movers (P1/P2/P5) keep reading the true grid.
+    """
+    return ~(state.known & (state.grid == WALL))
+
+
 def _manhattan_field(target: jax.Array, cfg: EnvConfig) -> jax.Array:
     """(H,W) Manhattan distance from every cell to `target` — the A* heuristic h."""
     rows = jnp.arange(cfg.height)[:, None]
@@ -87,9 +102,13 @@ def _manhattan_field(target: jax.Array, cfg: EnvConfig) -> jax.Array:
 
 def _expand_node(state: SearchState, cell: jax.Array, cfg: EnvConfig):
     """Expand one frontier `cell`: mark it visited, relax its free unvisited neighbors into the
-    frontier (g[n] = min(g[n], g[cell]+1)). Returns (frontier, visited, g_cost). Agent does NOT move."""
+    frontier (g[n] = min(g[n], g[cell]+1)). Returns (frontier, visited, g_cost). Agent does NOT move.
+
+    Passability is fog-aware (`_search_passable`): search relaxes into undiscovered cells (optimistic
+    freespace) and is blocked only by KNOWN walls."""
+    passable = _search_passable(state)
     nbrs = jnp.clip(cell + DELTAS, jnp.array([0, 0]), jnp.array([cfg.height - 1, cfg.width - 1]))
-    free = state.grid[nbrs[:, 0], nbrs[:, 1]] != WALL
+    free = passable[nbrs[:, 0], nbrs[:, 1]]
     not_visited = ~state.visited[nbrs[:, 0], nbrs[:, 1]]
     addable = free & not_visited
     tentative = state.g_cost[cell[0], cell[1]] + 1.0
@@ -115,6 +134,84 @@ def _random_frontier_cell(key: jax.Array, state: SearchState, cfg: EnvConfig) ->
     logits = jnp.where(flat, jax.random.gumbel(key, flat.shape), -jnp.inf)
     idx = jnp.argmax(logits)
     return jnp.stack([idx // cfg.width, idx % cfg.width]).astype(jnp.int32)
+
+
+_BIG = jnp.int32(1 << 30)
+
+
+def _commit_path(state: SearchState, cfg: EnvConfig):
+    """P11 Commit Path — walk up to cfg.commit_steps along DISCOVERED, search-passable cells toward
+    the goal. Returns (pos, energy, visit_counts, known) after the walk. Agent physically moves.
+
+    Each step goes to the discovered (g_cost finite, i.e. reached by prior P3/P4) and passable
+    neighbor that STRICTLY reduces Manhattan distance to the goal (monotone => no oscillation,
+    <= dist(start,goal) steps). Stops early on: reaching the goal, no closer discovered neighbor
+    (dead end in the searched region), or energy exhaustion. Per-step move cost is charged inside
+    the scan; with no prior search only the agent cell is discovered, so P11 is a no-op (it PAIRS
+    with P3/P4). Fog reveal is applied per committed step.
+    """
+    passable = _search_passable(state)
+    discovered = jnp.isfinite(state.g_cost)          # cells reached by prior P3/P4 expansion
+    walk_ok = passable & discovered
+    goal = state.goal_pos
+    lo = jnp.array([0, 0]); hi = jnp.array([cfg.height - 1, cfg.width - 1])
+    base = PRIMITIVE_COST[P11_COMMIT] * cfg.base_cost
+
+    def body(carry, _):
+        pos, energy, vc, known, done = carry
+        nbrs = jnp.clip(pos + DELTAS, lo, hi)                         # (4,2)
+        ok = walk_ok[nbrs[:, 0], nbrs[:, 1]]                         # discovered & passable
+        cur_d = jnp.abs(pos - goal).sum()
+        nd = jnp.abs(nbrs - goal).sum(axis=1)                        # (4,) Manhattan to goal
+        prog = ok & (nd < cur_d)                                     # strictly closer -> monotone
+        best = jnp.argmin(jnp.where(prog, nd, _BIG))
+        dest = nbrs[best]
+        cost = base * (1.0 + vc[dest[0], dest[1]].astype(jnp.float32))
+        can = prog.any() & (~done) & (energy >= cost)               # afford + progress + not stopped
+        new_pos = jnp.where(can, dest, pos)
+        new_energy = jnp.where(can, energy - cost, energy)
+        new_vc = vc.at[dest[0], dest[1]].add(jnp.where(can, 1, 0))
+        new_known = (reveal_disc(known, new_pos, cfg.sensor_radius, cfg)
+                     if cfg.fog_enabled else known)
+        new_done = done | (~can) | jnp.all(new_pos == goal)         # stop when stuck or arrived
+        return (new_pos, new_energy, new_vc, new_known, new_done), None
+
+    init = (state.agent_pos, state.energy, state.visit_counts, state.known, jnp.bool_(False))
+    (pos, energy, vc, known, _), _ = lax.scan(body, init, None, length=cfg.commit_steps)
+    return pos, energy, vc, known
+
+
+def _scout(state: SearchState, cfg: EnvConfig):
+    """P10 Scout Fork — a VIRTUAL greedy rollout over the known map; the agent does NOT move.
+
+    Simulates up to cfg.scout_steps greedy steps (each to the passable neighbor strictly closer in
+    Manhattan to the goal, optimistic freespace via `_search_passable`) from the agent's position,
+    then returns a lookahead summary: (reached, dist) where reached = did the virtual walk arrive at
+    the goal, dist = endpoint→goal Manhattan / (H+W). Surfaced in obs so the controller can decide
+    whether a plain greedy descent suffices or more search/memory is needed. Cost is charged flat
+    (cost 8) by the normal non-move path; this function is pure lookahead.
+    """
+    passable = _search_passable(state)
+    goal = state.goal_pos
+    lo = jnp.array([0, 0]); hi = jnp.array([cfg.height - 1, cfg.width - 1])
+
+    def body(carry, _):
+        pos, done = carry
+        nbrs = jnp.clip(pos + DELTAS, lo, hi)
+        ok = passable[nbrs[:, 0], nbrs[:, 1]]
+        cur_d = jnp.abs(pos - goal).sum()
+        nd = jnp.abs(nbrs - goal).sum(axis=1)
+        prog = ok & (nd < cur_d)
+        best = jnp.argmin(jnp.where(prog, nd, _BIG))
+        can = prog.any() & (~done)
+        new_pos = jnp.where(can, nbrs[best], pos)
+        new_done = done | (~can) | jnp.all(new_pos == goal)
+        return (new_pos, new_done), None
+
+    (end_pos, _), _ = lax.scan(body, (state.agent_pos, jnp.bool_(False)), None, length=cfg.scout_steps)
+    reached = jnp.all(end_pos == goal)
+    dist = jnp.abs(end_pos - goal).sum().astype(jnp.float32) / jnp.float32(cfg.height + cfg.width)
+    return reached, dist
 
 
 def apply_primitive(state: SearchState, pid: jax.Array, direction: jax.Array, cfg: EnvConfig):
@@ -195,11 +292,26 @@ def apply_primitive(state: SearchState, pid: jax.Array, direction: jax.Array, cf
     else:
         new_known = state.known
 
+    # --- P11 Commit Path: multi-step walk overrides the single-step motor fields when selected ---
+    is_commit = pid == P11_COMMIT
+    c_pos, c_energy, c_vc, c_known = _commit_path(state, cfg)
+    fin_pos = jnp.where(is_commit, c_pos, p_next)
+    fin_energy = jnp.where(is_commit, c_energy, state.energy - cost)
+    fin_vc = jnp.where(is_commit, c_vc, visit_counts)
+    fin_known = jnp.where(is_commit, c_known, new_known)
+
+    # --- P10 Scout Fork: virtual lookahead stored for obs (no movement; flat cost paid above) ---
+    is_scout = pid == P10_SCOUT
+    s_reached, s_dist = _scout(state, cfg)
+    new_scout_reached = jnp.where(is_scout, s_reached, state.scout_reached)
+    new_scout_dist = jnp.where(is_scout, s_dist, state.scout_dist)
+
     return state.replace(
-        agent_pos=p_next, visit_counts=visit_counts, energy=state.energy - cost,
+        agent_pos=fin_pos, visit_counts=fin_vc, energy=fin_energy,
         memory_buffer=new_buffer, mem_head=new_head, mem_count=new_count, mem_cursor=new_cursor,
         heading=new_heading, goal_stack=new_stack, goal_depth=new_depth,
-        frontier=new_frontier, visited=new_visited, g_cost=new_g, known=new_known, key=new_key,
+        frontier=new_frontier, visited=new_visited, g_cost=new_g, known=fin_known,
+        scout_reached=new_scout_reached, scout_dist=new_scout_dist, key=new_key,
     )
 
 

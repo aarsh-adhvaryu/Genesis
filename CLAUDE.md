@@ -102,16 +102,23 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   {−1 unknown,0 free,1 wall}, frac_known + goal_known scalars. **Goal = COMPASS** (rel_goal always
   in obs; fog hides walls, not goal direction — user decision). 55 tests green (+10 fog/P8). Fog
   slice learns 0.6%->~79% (200 upd, GPU) — `runs/fog_curve.png`.
-- **DECISION PENDING for A.3:** do the SEARCH/frontier primitives (P3 A*, P4 RRT; P10 Scout,
-  P11 Commit) operate on the TRUE grid or the `known` map under fog? Today all primitives read
-  `state.grid` (ground truth) — fog is obs-only (matches A.2's literal scope). For the thesis,
-  P3/P4 "searching" a fully-known graph is weak; frontier expansion into UNKNOWN space (known-map)
-  is the meaningful version and is what makes P8->P3 compose. Resolve when P10/P11 land (plan already
-  specs P10 Scout over the *known* map). Surface options before coding A.3.
-- **Resume here — Phase A.3 (P10 Scout Fork + P11 Commit Path, multi-step via inner lax.scan)**,
-  then obs/PPO hygiene (primitive-history, 128 hidden, LR anneal, value clip, obs norm,
-  lambda_budget>0, fix bench.py), instrumentation (checkpointing, wandb, primitive-call logging,
-  multi-seed runner). Then Phase B: DR baseline -> PAIRED + Robust PLR -> week-6 go/no-go gate.
+- [x] **Phase A.3 P10 Scout + P11 Commit + fog-aware search (2026-07-13): ALL 13 PRIMITIVES LIVE.**
+  **Search-under-fog decision = Option C + optimistic freespace** (user): reactive movers (P1/P2/P5)
+  read the TRUE grid; abstract search (P3/P4/P10/P11) plans over the KNOWN map via
+  `_search_passable = ¬(known ∧ wall)` — undiscovered cells assumed walkable (best hopeful route,
+  discover walls on arrival). Fog off => reduces to grid!=WALL (backward-compatible); P3/P4 retrofit
+  tested. **P11 Commit Path** = inner `lax.scan` (<=`cfg.commit_steps`=8) walking DISCOVERED
+  (g_cost finite) + passable cells strictly closer to goal; stops on arrival / dead-end / exhaustion;
+  per-step move cost; no-op without prior P3/P4 (enforces pairing). **P10 Scout Fork** = VIRTUAL
+  greedy rollout (`cfg.scout_steps`=8) over the known map, agent doesn't move, flat cost 8; stores
+  `state.scout_reached`/`scout_dist`, both surfaced in obs. 63 tests green (+8). Full-13 fog slice
+  learns 4.1%->~80% (200 upd, GPU).
+- **Resume here — Phase A.4 obs/PPO hygiene:** primitive-history one-hot (13×16) in obs; hidden
+  64->128; LR anneal, value clip, obs normalization; set `lambda_budget>0` (re-check 10–50× reward
+  invariant); fix `bench.py` to benchmark `step_primitive` (not the old 4-motor). Then A.5
+  instrumentation (checkpointing via `eqx.tree_serialise_leaves`, wandb, per-episode primitive-call
+  logging, multi-seed runner, GAE/PPO-update tests). Then Phase B: DR baseline -> PAIRED + Robust
+  PLR -> week-6 go/no-go gate.
 - **GPU: WORKING (2026-07-13)** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti). (Prior WSL NVML
   outage resolved via `wsl --shutdown`; if it recurs, that's the fix.)
 

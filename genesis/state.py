@@ -40,6 +40,9 @@ class SearchState:
     g_cost: chex.Array        # (H,W) float32 — best known cost-to-reach from the search root (inf=unset)
     # fog of war (P8 / occupancy obs): cells the agent has sensed. All-True when fog is disabled.
     known: chex.Array         # (H,W) bool    — sensed cells (accumulated); passive per-step + P8 burst
+    # P10 Scout Fork result (a virtual greedy lookahead; agent does NOT move): surfaced in obs
+    scout_reached: chex.Array # ()    bool    — did the last virtual rollout reach the goal?
+    scout_dist: chex.Array    # ()    float32 — endpoint→goal Manhattan / (H+W); 1.0 until first scout
     step_count: chex.Array    # ()    int32   — steps taken this episode (drives max_steps timeout)
     done: chex.Array          # ()    bool_   — episode finished (reached goal or timed out)
     key: chex.Array           # (2,)  uint32  — per-episode PRNG key (reproducible, vmap-independent)

@@ -32,6 +32,7 @@ def _state(agent, goal, energy=None, grid=None, heading=0, known=None):
         visited=jnp.zeros((H, W), bool),
         g_cost=jnp.full((H, W), jnp.inf, jnp.float32).at[agent[0], agent[1]].set(0.0),
         known=known,
+        scout_reached=jnp.bool_(False), scout_dist=jnp.float32(1.0),
         step_count=jnp.int32(0), done=jnp.bool_(False), key=jax.random.PRNGKey(0),
     )
 
@@ -64,8 +65,8 @@ def test_mask_only_implemented_and_p0_always_legal():
     m = np.asarray(P.action_mask(s, cfg))
     assert m.shape == (P.N_PRIMITIVES,)
     assert m[P.P0_IDLE] and m[P.P1_MOTOR] and m[P.P5_GRADIENT]
-    # unimplemented primitives masked off (P10 Scout / P11 Commit not built yet)
-    assert not m[10] and not m[11]  # P10/P11 multi-step primitives still masked
+    # all 13 primitives are implemented now -> with full energy every one is legal
+    assert m.all()
     # P0 stays legal even with ~zero budget
     s_broke = _state((5, 5), (8, 8), energy=0.0001)
     assert bool(np.asarray(P.action_mask(s_broke, cfg))[P.P0_IDLE])
@@ -182,6 +183,22 @@ def test_p3_expand_marks_visited_and_grows_frontier():
     assert float(s.energy - ns.energy) == float(P.PRIMITIVE_COST[P.P3_EXPAND])
 
 
+def test_p3_search_is_fog_aware_optimistic_vs_known_walls():
+    """Option C + optimistic: search expands into UNDISCOVERED cells (even true walls) but is
+    blocked by KNOWN walls. _search_passable = ¬(known ∧ wall)."""
+    g = jnp.ones((H, W), jnp.int8).at[1:-1, 1:-1].set(0)
+    g = g.at[5, 6].set(1)                                    # a true wall east of the agent
+    # undiscovered wall (known[5,6] = False) -> optimistically treated as free -> P3 expands in
+    unaware = jnp.ones((H, W), bool).at[5, 6].set(False)
+    ns = P.apply_primitive(_state((5, 5), (8, 8), grid=g, known=unaware),
+                           jnp.int32(P.P3_EXPAND), jnp.int32(0), cfg)
+    assert bool(np.asarray(ns.frontier)[5, 6])              # unknown wall planned through
+    # known wall (known[5,6] = True, the default) -> blocks search
+    ns2 = P.apply_primitive(_state((5, 5), (8, 8), grid=g),
+                            jnp.int32(P.P3_EXPAND), jnp.int32(0), cfg)
+    assert not bool(np.asarray(ns2.frontier)[5, 6])         # known wall blocks
+
+
 def test_p3_does_not_expand_through_walls():
     g = jnp.ones((H, W), jnp.int8).at[1:-1, 1:-1].set(0)
     g = g.at[5, 6].set(1)                                            # wall east of agent
@@ -207,3 +224,61 @@ def test_p4_random_expand_is_implemented_and_grows_search():
     assert bool(np.asarray(P.action_mask(s, cfg))[P.P4_FRONTIER])
     assert int(np.asarray(ns.visited).sum()) == 1                   # expanded exactly one node
     assert int(np.asarray(ns.frontier).sum()) >= 1                  # grew the frontier
+
+
+# --------------------------------------------------------------------------- P11 commit path
+def test_p11_implemented_in_mask():
+    s = _state((5, 5), (8, 8))
+    assert bool(np.asarray(P.action_mask(s, cfg))[P.P11_COMMIT])
+
+
+def test_p11_is_noop_without_prior_search():
+    """Only the agent cell is discovered at reset -> no discovered neighbor -> P11 can't commit."""
+    s = _state((5, 5), (5, 9))
+    ns = P.apply_primitive(s, jnp.int32(P.P11_COMMIT), jnp.int32(0), cfg)
+    assert tuple(np.asarray(ns.agent_pos)) == (5, 5)               # pairs with P3/P4; no-op alone
+    assert float(ns.energy) == float(s.energy)                    # nothing committed -> no cost
+
+
+def test_p11_commits_along_discovered_path_toward_goal():
+    s = _state((5, 5), (5, 9))                                     # open room, goal 4 east
+    for _ in range(20):                                            # A* discovers the corridor
+        s = P.apply_primitive(s, jnp.int32(P.P3_EXPAND), jnp.int32(0), cfg)
+    start_col = int(s.agent_pos[1])
+    ns = P.apply_primitive(s, jnp.int32(P.P11_COMMIT), jnp.int32(0), cfg)
+    end = tuple(np.asarray(ns.agent_pos))
+    assert abs(end[1] - 9) < abs(start_col - 9)                    # moved closer to the goal column
+    assert float(ns.energy) < float(s.energy)                     # per-step move cost was charged
+
+
+def test_p11_reaching_goal_via_step_sets_done():
+    s = _state((5, 7), (5, 9))                                     # goal 2 east
+    for _ in range(20):
+        s = P.apply_primitive(s, jnp.int32(P.P3_EXPAND), jnp.int32(0), cfg)
+    ns, r, d = P.step_primitive(s, jnp.int32(P.P11_COMMIT), jnp.int32(0), cfg)
+    assert tuple(np.asarray(ns.agent_pos)) == (5, 9)              # committed all the way to goal
+    assert bool(d) and float(r) > 0.0                            # goal reached ends the episode
+
+
+# --------------------------------------------------------------------------- P10 scout fork
+def test_p10_implemented_in_mask():
+    s = _state((5, 5), (8, 8))
+    assert bool(np.asarray(P.action_mask(s, cfg))[P.P10_SCOUT])
+
+
+def test_p10_scout_is_virtual_costs_8_and_reaches_in_open_room():
+    s = _state((5, 5), (5, 9))                                     # open room, greedy reaches goal
+    ns = P.apply_primitive(s, jnp.int32(P.P10_SCOUT), jnp.int32(0), cfg)
+    assert tuple(np.asarray(ns.agent_pos)) == (5, 5)              # VIRTUAL: agent does not move
+    assert float(s.energy - ns.energy) == float(P.PRIMITIVE_COST[P.P10_SCOUT])  # flat cost 8
+    assert bool(ns.scout_reached)                                 # lookahead reaches the goal
+    assert float(ns.scout_dist) == 0.0                            # endpoint is the goal -> dist 0
+
+
+def test_p10_scout_reports_stuck_behind_known_wall():
+    g = jnp.ones((H, W), jnp.int8).at[1:-1, 1:-1].set(0)
+    g = g.at[1:-1, 7].set(1)                                       # known wall column agent<->goal
+    s = _state((5, 5), (5, 9), grid=g)
+    ns = P.apply_primitive(s, jnp.int32(P.P10_SCOUT), jnp.int32(0), cfg)
+    assert not bool(ns.scout_reached)                             # greedy can't cross a known wall
+    assert float(ns.scout_dist) > 0.0                            # endpoint remains short of the goal

@@ -68,6 +68,10 @@ class EnvConfig:
     goal_stack_size: int = 4     # max nested subgoals
     subgoal_stride: int = 4      # cells P12 projects a subgoal in the chosen direction
 
+    # --- Multi-step search primitives (P10 Scout / P11 Commit): inner-scan bounds ---
+    commit_steps: int = 8        # P11 max steps committed along the discovered path per call
+    scout_steps: int = 8         # P10 max virtual greedy steps rolled out (no real movement)
+
     def __post_init__(self) -> None:
         # Shapes must be positive.
         assert self.height > 0 and self.width > 0, "grid dims must be positive"

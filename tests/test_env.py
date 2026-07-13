@@ -63,6 +63,8 @@ def empty_state(agent, goal) -> SearchState:
         visited=jnp.zeros((H, W), bool),
         g_cost=jnp.full((H, W), jnp.inf, jnp.float32).at[agent[0], agent[1]].set(0.0),
         known=jnp.ones((H, W), bool),          # default cfg has fog off -> fully observable
+        scout_reached=jnp.bool_(False),
+        scout_dist=jnp.float32(1.0),
         step_count=jnp.int32(0),
         done=jnp.bool_(False),
         key=jax.random.PRNGKey(0),
@@ -209,13 +211,15 @@ def test_obs_shape_and_values():
     s = empty_state((3, 4), (5, 5))
     o = np.asarray(jax.jit(E.obs, static_argnums=1)(s, cfg))
     K2, M2 = cfg.obs_patch**2, cfg.occ_crop**2
-    # layout: pos(2) rel_goal(2) patch(K2) budget(1) mem(3) goal_found(1) occ(M2) frac_known(1) goal_known(1)
-    assert o.shape == (E.obs_size(cfg),) == (4 + K2 + 1 + 3 + 1 + M2 + 2,)
+    # layout: pos(2) rel_goal(2) patch(K2) budget(1) mem(3) goal_found(1) occ(M2)
+    #         frac_known(1) goal_known(1) scout_reached(1) scout_dist(1)
+    assert o.shape == (E.obs_size(cfg),) == (4 + K2 + 1 + 3 + 1 + M2 + 2 + 2,)
     assert o[4 + K2] == pytest.approx(1.0)             # full budget at start -> ratio 1.0
     assert o[4 + K2 + 4] == pytest.approx(0.0)         # goal_found: frontier hasn't reached goal yet
-    # last two scalars: fog off (default cfg) -> everything known, goal cell known
-    assert o[-2] == pytest.approx(1.0)                 # frac_known = 1.0 with fog off
-    assert o[-1] == pytest.approx(1.0)                 # goal_known = 1.0 with fog off
+    assert o[-4] == pytest.approx(1.0)                 # frac_known = 1.0 with fog off
+    assert o[-3] == pytest.approx(1.0)                 # goal_known = 1.0 with fog off
+    assert o[-2] == pytest.approx(0.0)                 # scout_reached = False before any P10
+    assert o[-1] == pytest.approx(1.0)                 # scout_dist init = 1.0 (uninformative)
     # pos/scale in [0,1)
     assert 0.0 <= o[0] < 1.0 and 0.0 <= o[1] < 1.0
     # relative goal vector = (goal - agent)/scale
