@@ -72,6 +72,9 @@ class EnvConfig:
     commit_steps: int = 8        # P11 max steps committed along the discovered path per call
     scout_steps: int = 8         # P10 max virtual greedy steps rolled out (no real movement)
 
+    # --- Controller observation: rolling window of recent primitive calls (13×L one-hot in obs) ---
+    history_len: int = 16        # number of most-recent primitive ids surfaced (recent-first)
+
     def __post_init__(self) -> None:
         # Shapes must be positive.
         assert self.height > 0 and self.width > 0, "grid dims must be positive"
@@ -80,6 +83,14 @@ class EnvConfig:
         assert self.max_steps > 0, "max_steps must be positive"
         # Generation ranges must be a valid sub-interval of [0, 1).
         assert 0.0 <= self.wall_density_min <= self.wall_density_max < 1.0, "bad wall-density range"
+
+        # Budget-preservation shaping must not exceed the per-step time penalty, or an agent could
+        # FARM positive reward by idling (P0 costs 0 energy -> keeps B high -> +lambda*(B/B0) each
+        # step forever). With lambda <= time_penalty the net per-step reward is <= 0 (idling nets 0,
+        # wasting energy is penalized), preserving the "must reach the goal" incentive.
+        assert 0.0 <= self.lambda_budget <= self.time_penalty, (
+            f"lambda_budget ({self.lambda_budget}) must be in [0, time_penalty ({self.time_penalty})]"
+        )
 
         # Topology-family knobs (Phase A.1).
         assert len(self.topologies) > 0 and set(self.topologies) <= {0, 1, 2}, "bad topology set"

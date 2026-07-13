@@ -352,6 +352,7 @@ def _finish(key: jax.Array, walls: jax.Array, cfg: EnvConfig) -> SearchState:
         known=known,
         scout_reached=jnp.bool_(False),      # no scout run yet
         scout_dist=jnp.float32(1.0),         # uninformative until P10 is called
+        prim_history=-jnp.ones((cfg.history_len,), dtype=jnp.int32),  # empty (recent-first)
         step_count=jnp.int32(0),
         done=jnp.bool_(False),
         key=key,

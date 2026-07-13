@@ -23,6 +23,8 @@ import jax.numpy as jnp
 import optax
 from jax import lax
 
+from genesis.normalizer import RunningNorm, normalize
+
 
 @dataclass(frozen=True)
 class PPOConfig:
@@ -59,13 +61,16 @@ class Metrics(NamedTuple):
     clip_frac: jax.Array
 
 
-def make_optimizer(ppo: PPOConfig) -> optax.GradientTransformation:
-    """Global-norm gradient clipping followed by Adam (standard PPO optimizer)."""
-    return optax.chain(optax.clip_by_global_norm(ppo.max_grad_norm), optax.adam(ppo.lr))
+def make_optimizer(ppo: PPOConfig, n_opt_steps: int | None = None) -> optax.GradientTransformation:
+    """Global-norm gradient clipping followed by Adam. If `n_opt_steps` is given, the learning rate
+    is LINEARLY ANNEALED lr -> 0 over that many optimizer steps (n_updates·n_epochs·n_minibatches),
+    the standard PPO schedule; otherwise the lr is constant."""
+    lr = ppo.lr if n_opt_steps is None else optax.linear_schedule(ppo.lr, 0.0, n_opt_steps)
+    return optax.chain(optax.clip_by_global_norm(ppo.max_grad_norm), optax.adam(lr))
 
 
-def ppo_loss(net, batch: Batch, ppo: PPOConfig):
-    prim_logits, dir_logits, value = jax.vmap(net)(batch.obs)
+def ppo_loss(net, batch: Batch, ppo: PPOConfig, norm: RunningNorm):
+    prim_logits, dir_logits, value = jax.vmap(net)(normalize(norm, batch.obs))
     # re-apply the SAME budget mask used at action time so the ratio is consistent
     prim_logits = jnp.where(batch.prim_mask, prim_logits, -1e9)
     prim_dist = distrax.Categorical(logits=prim_logits)
@@ -81,7 +86,10 @@ def ppo_loss(net, batch: Batch, ppo: PPOConfig):
     pg_clipped = jnp.clip(ratio, 1.0 - ppo.clip_eps, 1.0 + ppo.clip_eps) * adv
     pg_loss = -jnp.minimum(pg_unclipped, pg_clipped).mean()          # maximize gain -> minimize -gain
 
-    v_loss = 0.5 * jnp.mean((value - batch.ret) ** 2)
+    # clipped value loss (PPO2): penalize the larger of raw / clipped-around-V_old squared error,
+    # so a single update can't move V too far — the value analogue of the policy trust region.
+    v_clipped = batch.value + jnp.clip(value - batch.value, -ppo.clip_eps, ppo.clip_eps)
+    v_loss = 0.5 * jnp.mean(jnp.maximum((value - batch.ret) ** 2, (v_clipped - batch.ret) ** 2))
     entropy = (prim_dist.entropy() + dir_dist.entropy()).mean()      # factored policy: entropies add
     total = pg_loss + ppo.vf_coef * v_loss - ppo.ent_coef * entropy
 
@@ -92,12 +100,12 @@ def ppo_loss(net, batch: Batch, ppo: PPOConfig):
 
 
 def make_update(optimizer: optax.GradientTransformation, ppo: PPOConfig):
-    """Return update(net, opt_state, batch, key) -> (net, opt_state, mean_metrics)."""
+    """Return update(net, opt_state, batch, key, norm) -> (net, opt_state, mean_metrics)."""
 
-    def loss_fn(net, b):
-        return ppo_loss(net, b, ppo)
+    def loss_fn(net, b, norm):
+        return ppo_loss(net, b, ppo, norm)
 
-    def update(net, opt_state, batch: Batch, key):
+    def update(net, opt_state, batch: Batch, key, norm: RunningNorm):
         n_samples = batch.obs.shape[0]
         mb_size = n_samples // ppo.n_minibatches
 
@@ -111,7 +119,7 @@ def make_update(optimizer: optax.GradientTransformation, ppo: PPOConfig):
 
             def mb_step(carry, mb):
                 net, opt_state = carry
-                (_, metrics), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(net, mb)
+                (_, metrics), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(net, mb, norm)
                 updates, opt_state = optimizer.update(grads, opt_state)
                 net = eqx.apply_updates(net, updates)
                 return (net, opt_state), metrics

@@ -33,6 +33,7 @@ def _state(agent, goal, energy=None, grid=None, heading=0, known=None):
         g_cost=jnp.full((H, W), jnp.inf, jnp.float32).at[agent[0], agent[1]].set(0.0),
         known=known,
         scout_reached=jnp.bool_(False), scout_dist=jnp.float32(1.0),
+        prim_history=-jnp.ones((cfg.history_len,), jnp.int32),
         step_count=jnp.int32(0), done=jnp.bool_(False), key=jax.random.PRNGKey(0),
     )
 
@@ -258,6 +259,16 @@ def test_p11_reaching_goal_via_step_sets_done():
     ns, r, d = P.step_primitive(s, jnp.int32(P.P11_COMMIT), jnp.int32(0), cfg)
     assert tuple(np.asarray(ns.agent_pos)) == (5, 9)              # committed all the way to goal
     assert bool(d) and float(r) > 0.0                            # goal reached ends the episode
+
+
+# --------------------------------------------------------------------------- primitive history
+def test_prim_history_records_recent_calls_recent_first():
+    s = _state((5, 5), (8, 8))
+    s1 = P.apply_primitive(s, jnp.int32(P.P1_MOTOR), jnp.int32(3), cfg)
+    s2 = P.apply_primitive(s1, jnp.int32(P.P6_WRITE), jnp.int32(0), cfg)
+    hist = np.asarray(s2.prim_history)
+    assert hist[0] == P.P6_WRITE and hist[1] == P.P1_MOTOR   # most-recent first
+    assert (hist[2:] == -1).all()                            # older slots still empty
 
 
 # --------------------------------------------------------------------------- P10 scout fork

@@ -21,6 +21,7 @@ from genesis.config import EnvConfig
 from genesis.env import obs as obs_fn
 from genesis.env import obs_size, reset
 from genesis.network import ActorCritic
+from genesis.normalizer import init_norm, normalize, update_norm
 from genesis.ppo import Batch, PPOConfig, make_optimizer, make_update
 from genesis.primitives import N_DIRECTIONS, N_PRIMITIVES, action_mask, step_primitive
 from genesis.rollout import collect_rollout, compute_gae
@@ -28,9 +29,9 @@ from genesis.rollout import collect_rollout, compute_gae
 _NEG_INF = -1e9
 
 
-def _greedy_action(net, state, cfg):
-    """Deterministic factored action: masked-argmax primitive + argmax direction."""
-    prim_logits, dir_logits, _ = net(obs_fn(state, cfg))
+def _greedy_action(net, state, cfg, norm):
+    """Deterministic factored action: masked-argmax primitive + argmax direction (normalized obs)."""
+    prim_logits, dir_logits, _ = net(normalize(norm, obs_fn(state, cfg)))
     prim_logits = jnp.where(action_mask(state, cfg), prim_logits, _NEG_INF)
     return jnp.argmax(prim_logits), jnp.argmax(dir_logits)
 
@@ -42,9 +43,12 @@ def make_train_step(env_cfg: EnvConfig, ppo_cfg: PPOConfig, horizon: int, optimi
     update = make_update(optimizer, ppo_cfg)
 
     @eqx.filter_jit
-    def train_step(net, opt_state, states, key):
+    def train_step(net, opt_state, states, key, norm):
         key, k_roll, k_upd = jax.random.split(key, 3)
-        trans, final_states, last_value, _ = collect_rollout(net, states, k_roll, env_cfg, horizon)
+        trans, final_states, last_value, _ = collect_rollout(
+            net, states, k_roll, env_cfg, horizon, norm)
+        # fold this rollout's RAW observations into the running normalizer BEFORE the PPO epochs
+        norm = update_norm(norm, trans.obs.reshape(-1, trans.obs.shape[-1]))
         adv, ret = compute_gae(trans, last_value, ppo_cfg.gamma, ppo_cfg.gae_lambda)
 
         flat = lambda x: x.reshape((x.shape[0] * x.shape[1],) + x.shape[2:])  # (T,N,..)->(T*N,..)
@@ -53,10 +57,10 @@ def make_train_step(env_cfg: EnvConfig, ppo_cfg: PPOConfig, horizon: int, optimi
             log_prob=flat(trans.log_prob), value=flat(trans.value), advantage=flat(adv),
             ret=flat(ret), prim_mask=flat(trans.prim_mask),
         )
-        net, opt_state, metrics = update(net, opt_state, batch, k_upd)
+        net, opt_state, metrics = update(net, opt_state, batch, k_upd, norm)
         diag = {"mean_step_reward": trans.reward.mean(), "entropy": metrics.entropy,
                 "approx_kl": metrics.approx_kl, "loss": metrics.loss}
-        return net, opt_state, final_states, key, diag
+        return net, opt_state, final_states, key, norm, diag
     return train_step
 
 
@@ -64,13 +68,14 @@ def make_greedy_eval(env_cfg: EnvConfig, n_eval: int):
     """Build a jitted unbiased success-rate evaluator: run n_eval greedy episodes to completion."""
 
     @eqx.filter_jit
-    def evaluate(net, key):
+    def evaluate(net, key, norm):
         states = jax.vmap(reset, in_axes=(0, None))(jax.random.split(key, n_eval), env_cfg)
         solved0 = jax.vmap(lambda s: jnp.all(s.agent_pos == s.goal_pos))(states)  # degenerate starts
 
         def body(carry, _):
             states, done_mask, succ_mask = carry
-            prims, dirs = jax.vmap(_greedy_action, in_axes=(None, 0, None))(net, states, env_cfg)
+            prims, dirs = jax.vmap(_greedy_action, in_axes=(None, 0, None, None))(
+                net, states, env_cfg, norm)
             states, reward, done = jax.vmap(step_primitive, in_axes=(0, 0, 0, None))(
                 states, prims, dirs, env_cfg)
             newly_done = done & (~done_mask)
@@ -84,7 +89,7 @@ def make_greedy_eval(env_cfg: EnvConfig, n_eval: int):
     return evaluate
 
 
-def run_greedy_episode(net, env_cfg: EnvConfig, key, max_steps: int):
+def run_greedy_episode(net, env_cfg: EnvConfig, key, max_steps: int, norm):
     """Roll a single deterministic (argmax) episode; return (final_state, n_steps, reached)."""
     state = reset(key, env_cfg)
     reached = bool(jnp.all(state.agent_pos == state.goal_pos))
@@ -92,7 +97,7 @@ def run_greedy_episode(net, env_cfg: EnvConfig, key, max_steps: int):
     for _ in range(max_steps):
         if reached:
             break
-        prim, direction = _greedy_action(net, state, env_cfg)
+        prim, direction = _greedy_action(net, state, env_cfg, norm)
         state, reward, done = step_primitive(state, prim, direction, env_cfg)
         steps += 1
         if bool(done):
@@ -102,16 +107,19 @@ def run_greedy_episode(net, env_cfg: EnvConfig, key, max_steps: int):
 
 
 def train_run(env_cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, n_envs=256, horizon=32,
-              n_updates=300, eval_every=10, n_eval=512, tag="slice", seed=0):
+              n_updates=300, eval_every=10, n_eval=512, hidden=128, anneal_lr=True, tag="slice", seed=0):
     """Run the PPO loop on `env_cfg`; log greedy success; save runs/<tag>_curve.png + trajectory.
 
-    Returns (net, hist_upd, hist_succ). Reusable across configs (slice, scaled, primitives, ...).
+    Returns (net, norm, hist_upd, hist_succ). Reusable across configs (slice, scaled, primitives, ...).
     """
     os.makedirs(RUNS_DIR, exist_ok=True)
     key = jax.random.PRNGKey(seed)
     key, k_net, k_reset = jax.random.split(key, 3)
-    net = ActorCritic(obs_size(env_cfg), N_PRIMITIVES, N_DIRECTIONS, hidden=64, key=k_net)
-    optimizer = make_optimizer(ppo_cfg)
+    net = ActorCritic(obs_size(env_cfg), N_PRIMITIVES, N_DIRECTIONS, hidden=hidden, key=k_net)
+    norm = init_norm(obs_size(env_cfg))                       # running obs normalizer (carried + saved)
+    # linear LR anneal over every optimizer step across the whole run
+    n_opt_steps = n_updates * ppo_cfg.n_epochs * ppo_cfg.n_minibatches if anneal_lr else None
+    optimizer = make_optimizer(ppo_cfg, n_opt_steps)
     opt_state = optimizer.init(eqx.filter(net, eqx.is_array))
     states = jax.vmap(reset, in_axes=(0, None))(jax.random.split(k_reset, n_envs), env_cfg)
 
@@ -126,10 +134,10 @@ def train_run(env_cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, n_envs=25
     hist_upd, hist_succ = [], []
     t0 = time.perf_counter()
     for i in range(1, n_updates + 1):
-        net, opt_state, states, key, diag = train_step(net, opt_state, states, key)
+        net, opt_state, states, key, norm, diag = train_step(net, opt_state, states, key, norm)
         if i % eval_every == 0 or i == 1:
             key, k_eval = jax.random.split(key)
-            succ = float(evaluate(net, k_eval))
+            succ = float(evaluate(net, k_eval, norm))
             hist_upd.append(i); hist_succ.append(succ)
             print(f"{i:>4} | {succ*100:>14.1f}% | {float(diag['mean_step_reward']):>8.3f} | "
                   f"{float(diag['entropy']):>7.3f} | {float(diag['approx_kl']):>7.4f} | "
@@ -148,7 +156,8 @@ def train_run(env_cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, n_envs=25
 
     # --- a final greedy episode, with its path drawn ---
     from genesis.render import save_grid
-    fstate, nsteps, reached = run_greedy_episode(net, env_cfg, jax.random.PRNGKey(999), env_cfg.max_steps)
+    fstate, nsteps, reached = run_greedy_episode(
+        net, env_cfg, jax.random.PRNGKey(999), env_cfg.max_steps, norm)
     traj_path = os.path.join(RUNS_DIR, f"{tag}_episode.png")
     save_grid(fstate, traj_path, title=f"[{tag}] greedy: {'REACHED' if reached else 'failed'} in {nsteps} steps",
               show_trail=True)
@@ -156,13 +165,14 @@ def train_run(env_cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, n_envs=25
     print("-" * 64)
     print(f"greedy success%: start {hist_succ[0]*100:.1f} -> final {hist_succ[-1]*100:.1f}")
     print(f"saved: {curve_path}  |  {traj_path}")
-    return net, hist_upd, hist_succ
+    return net, norm, hist_upd, hist_succ
 
 
 def main():
     """The original watchable slice: small/easy 11x11 maps, fast visible learning."""
     env_cfg = EnvConfig(
-        height=11, width=11, max_steps=50, r_goal=20.0, time_penalty=0.02, wall_density_max=0.10
+        height=11, width=11, max_steps=50, r_goal=20.0, time_penalty=0.02, wall_density_max=0.10,
+        lambda_budget=0.02,   # == time_penalty: rewards reaching the goal with budget to spare (no idling farm)
     )
     train_run(env_cfg, n_updates=300, tag="slice")
 

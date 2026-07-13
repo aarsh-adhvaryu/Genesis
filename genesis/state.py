@@ -43,6 +43,8 @@ class SearchState:
     # P10 Scout Fork result (a virtual greedy lookahead; agent does NOT move): surfaced in obs
     scout_reached: chex.Array # ()    bool    — did the last virtual rollout reach the goal?
     scout_dist: chex.Array    # ()    float32 — endpoint→goal Manhattan / (H+W); 1.0 until first scout
+    # rolling window of the last L executed primitive ids (recent-first; -1 = empty), one-hot in obs
+    prim_history: chex.Array  # (L,)  int32   — controller sees its own recent procedure
     step_count: chex.Array    # ()    int32   — steps taken this episode (drives max_steps timeout)
     done: chex.Array          # ()    bool_   — episode finished (reached goal or timed out)
     key: chex.Array           # (2,)  uint32  — per-episode PRNG key (reproducible, vmap-independent)

@@ -22,6 +22,9 @@ from genesis.state import SearchState, current_target, selected_waypoint
 # Action -> (drow, dcol). 0=up, 1=down, 2=left, 3=right. (row,col) convention.
 DELTAS = jnp.array([[-1, 0], [1, 0], [0, -1], [0, 1]], dtype=jnp.int32)
 N_ACTIONS = 4
+# one-hot depth for the primitive-history obs block; MUST equal primitives.N_PRIMITIVES
+# (kept local to avoid an env<-primitives import cycle; the count is fixed at 13 by design).
+_N_PRIMITIVES = 13
 
 
 def _dest_cell(p: jax.Array, action: jax.Array, grid: jax.Array, cfg: EnvConfig) -> jax.Array:
@@ -95,8 +98,10 @@ def reset(key: jax.Array, cfg: EnvConfig) -> SearchState:
 
 def obs_size(cfg: EnvConfig) -> int:
     """Obs length: pos(2)+rel_goal(2)+KxK patch+budget(1)+memory(3)+goal_found(1)
-    + MxM occupancy crop + frac_known(1) + goal_known(1) + scout_reached(1) + scout_dist(1)."""
-    return 4 + cfg.obs_patch * cfg.obs_patch + 1 + 3 + 1 + cfg.occ_crop * cfg.occ_crop + 2 + 2
+    + MxM occupancy crop + (L×13) primitive history + frac_known(1) + goal_known(1)
+    + scout_reached(1) + scout_dist(1)."""
+    return (4 + cfg.obs_patch * cfg.obs_patch + 1 + 3 + 1 + cfg.occ_crop * cfg.occ_crop
+            + cfg.history_len * _N_PRIMITIVES + 2 + 2)
 
 
 def obs(state: SearchState, cfg: EnvConfig) -> jax.Array:
@@ -138,7 +143,10 @@ def obs(state: SearchState, cfg: EnvConfig) -> jax.Array:
     occ = lax.dynamic_slice(occ_pad, (ar, ac), (M, M))
     frac_known = jnp.array([state.known.mean()], dtype=jnp.float32)
     goal_known = jnp.array([state.known[gr, gc]], dtype=jnp.float32)
+    # primitive history: last L executed primitives as recent-first one-hot; -1 (empty) -> zero row
+    hist = jax.nn.one_hot(state.prim_history, _N_PRIMITIVES).reshape(-1)
     # P10 Scout Fork lookahead summary: did a virtual greedy walk reach the goal, and how close.
     scout = jnp.array([state.scout_reached, state.scout_dist], dtype=jnp.float32)
     return jnp.concatenate([pos_norm, rel_goal, patch.reshape(-1), budget, mem_feat,
-                            jnp.array([goal_found]), occ.reshape(-1), frac_known, goal_known, scout])
+                            jnp.array([goal_found]), occ.reshape(-1), hist,
+                            frac_known, goal_known, scout])

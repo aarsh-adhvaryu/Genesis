@@ -113,12 +113,19 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   greedy rollout (`cfg.scout_steps`=8) over the known map, agent doesn't move, flat cost 8; stores
   `state.scout_reached`/`scout_dist`, both surfaced in obs. 63 tests green (+8). Full-13 fog slice
   learns 4.1%->~80% (200 upd, GPU).
-- **Resume here — Phase A.4 obs/PPO hygiene:** primitive-history one-hot (13×16) in obs; hidden
-  64->128; LR anneal, value clip, obs normalization; set `lambda_budget>0` (re-check 10–50× reward
-  invariant); fix `bench.py` to benchmark `step_primitive` (not the old 4-motor). Then A.5
-  instrumentation (checkpointing via `eqx.tree_serialise_leaves`, wandb, per-episode primitive-call
-  logging, multi-seed runner, GAE/PPO-update tests). Then Phase B: DR baseline -> PAIRED + Robust
-  PLR -> week-6 go/no-go gate.
+- [x] **Phase A.4 obs/PPO hygiene (2026-07-13):** primitive-history one-hot (13×`history_len`=16,
+  recent-first) in obs via `state.prim_history` ring; hidden 64->**128** (`train_run(hidden=128)`);
+  **LR linear anneal** (`make_optimizer(ppo, n_opt_steps)`); **value clipping** (PPO2, in `ppo_loss`);
+  **running mean/std obs normalization** (`normalizer.py` RunningNorm, threaded through rollout/ppo/
+  train/eval, folded post-rollout, saved with the net later); **`lambda_budget` enabled** in training
+  cfgs (=time_penalty; config assert `lambda<=time_penalty` prevents idling reward-farm); `bench.py`
+  now benchmarks `step_primitive` (all-13, incl. P10/P11 scans). 68 tests green (+5: normalizer, GAE,
+  train-step smoke, history). NOTE: obs is much wider now (~600+ dims: +208 history +81 occ) — trains
+  fine in the smoke; **user runs the real training** (`python -m genesis.train`) to confirm the curve.
+- **Resume here — Phase A.5 instrumentation:** checkpointing (`eqx.tree_serialise_leaves` for net +
+  save `RunningNorm` + PPOConfig), wandb logging, **per-episode primitive-call logging** to
+  compressed arrays (feeds Exp B mining — `prim_history` gives the raw material), multi-seed runner
+  (>=5 headline / >=3 ablation). Then Phase B: DR baseline -> PAIRED + Robust PLR -> week-6 go/no-go.
 - **GPU: WORKING (2026-07-13)** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti). (Prior WSL NVML
   outage resolved via `wsl --shutdown`; if it recurs, that's the fix.)
 

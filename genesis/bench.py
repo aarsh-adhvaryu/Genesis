@@ -1,8 +1,10 @@
-"""bench.py — throughput benchmark for the Stage-1 env. Run: `python -m genesis.bench`.
+"""bench.py — throughput benchmark for the training env. Run: `python -m genesis.bench`.
 
-Measures env steps/sec = (N * T) / wall_time with warmup (XLA compile) excluded and the result
-blocked-on inside the timed region (JAX dispatch is async). Also times vmapped reset (the heavier
-kernel: it runs the H*W-iteration flood-fill). Reference target: 50k steps/sec.
+Benchmarks the ACTUAL training step (`step_primitive`: the factored 13-primitive interface,
+including the P10/P11 inner scans and fog reveals), NOT the legacy 4-action motor — so the number
+describes the env the controller actually trains in. Measures steps/sec = (N * T) / wall_time with
+warmup (XLA compile) excluded and the result blocked-on inside the timed region (JAX dispatch is
+async). Also times vmapped reset (the heavier kernel: the H*W-iteration flood-fill).
 """
 
 from __future__ import annotations
@@ -10,17 +12,17 @@ from __future__ import annotations
 import time
 
 import jax
-import jax.numpy as jnp
 from jax import lax
 
 from genesis.config import EnvConfig
-from genesis.env import N_ACTIONS, reset, step
+from genesis.env import reset
+from genesis.primitives import N_DIRECTIONS, N_PRIMITIVES, step_primitive
 
 
 def _make_rollout(cfg: EnvConfig, n_envs: int, horizon: int):
-    """Compiled fn: reset N envs, then lax.scan `horizon` random-action steps. cfg/N/T baked in."""
+    """Compiled fn: reset N envs, then lax.scan `horizon` random-primitive steps. cfg/N/T baked in."""
     reset_v = jax.vmap(reset, in_axes=(0, None))
-    step_v = jax.vmap(step, in_axes=(0, 0, None))
+    step_v = jax.vmap(step_primitive, in_axes=(0, 0, 0, None))
 
     @jax.jit
     def run(key):
@@ -28,8 +30,10 @@ def _make_rollout(cfg: EnvConfig, n_envs: int, horizon: int):
         states = reset_v(jax.random.split(k_reset, n_envs), cfg)
 
         def body(states, akey):
-            actions = jax.random.randint(akey, (n_envs,), 0, N_ACTIONS)
-            next_states, reward, _ = step_v(states, actions, cfg)
+            k_p, k_d = jax.random.split(akey)
+            prims = jax.random.randint(k_p, (n_envs,), 0, N_PRIMITIVES)     # all 13 (unmasked = worst case)
+            dirs = jax.random.randint(k_d, (n_envs,), 0, N_DIRECTIONS)
+            next_states, reward, _ = step_v(states, prims, dirs, cfg)
             return next_states, reward
 
         _, rewards = lax.scan(body, states, jax.random.split(k_act, horizon))

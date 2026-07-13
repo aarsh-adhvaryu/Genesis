@@ -23,6 +23,7 @@ from genesis.config import EnvConfig
 from genesis.env import obs as obs_fn
 from genesis.env import reset
 from genesis.network import ActorCritic
+from genesis.normalizer import RunningNorm, normalize
 from genesis.primitives import action_mask, step_primitive
 from genesis.state import SearchState
 
@@ -47,25 +48,31 @@ def _reset_if_done(state: SearchState, done: jax.Array, key: jax.Array, cfg: Env
     return jax.tree_util.tree_map(lambda cur, new: jnp.where(done, new, cur), state, fresh)
 
 
-def _policy(net, state, cfg):
-    """Per-env: mask primitive logits, build the two Categoricals. Returns (prim_dist, dir_dist, value, mask)."""
-    o = obs_fn(state, cfg)
+def _policy(net, state, cfg, norm: RunningNorm):
+    """Per-env: normalize obs, mask primitive logits, build the two Categoricals.
+    Returns (prim_dist, dir_dist, value, mask)."""
+    o = normalize(norm, obs_fn(state, cfg))
     prim_logits, dir_logits, value = net(o)
     mask = action_mask(state, cfg)
     prim_logits = jnp.where(mask, prim_logits, _NEG_INF)
     return distrax.Categorical(logits=prim_logits), distrax.Categorical(logits=dir_logits), value, mask
 
 
-def collect_rollout(net: ActorCritic, states: SearchState, key: jax.Array, cfg: EnvConfig, horizon: int):
-    """Run `net` for `horizon` steps. Returns (transitions[T,N], final_states, last_value[N], key)."""
+def collect_rollout(net: ActorCritic, states: SearchState, key: jax.Array, cfg: EnvConfig,
+                    horizon: int, norm: RunningNorm):
+    """Run `net` for `horizon` steps. Returns (transitions[T,N], final_states, last_value[N], key).
+
+    Transitions store RAW obs (the normalizer is updated from them post-rollout); the policy and the
+    bootstrap value are computed on NORMALIZED obs using the passed-in `norm`."""
     n_envs = states.step_count.shape[0]
 
     def body(carry, _):
         states, key = carry
         key, k_prim, k_dir, k_reset = jax.random.split(key, 4)
 
-        obs_b = jax.vmap(obs_fn, in_axes=(0, None))(states, cfg)
-        prim_dist, dir_dist, values, masks = jax.vmap(_policy, in_axes=(None, 0, None))(net, states, cfg)
+        obs_b = jax.vmap(obs_fn, in_axes=(0, None))(states, cfg)          # raw obs (stored)
+        prim_dist, dir_dist, values, masks = jax.vmap(
+            _policy, in_axes=(None, 0, None, None))(net, states, cfg, norm)
         primitives = prim_dist.sample(seed=k_prim)
         directions = dir_dist.sample(seed=k_dir)
         log_probs = prim_dist.log_prob(primitives) + dir_dist.log_prob(directions)
@@ -83,7 +90,7 @@ def collect_rollout(net: ActorCritic, states: SearchState, key: jax.Array, cfg: 
     (final_states, key), transitions = lax.scan(body, (states, key), None, length=horizon)
 
     final_obs = jax.vmap(obs_fn, in_axes=(0, None))(final_states, cfg)
-    _, _, last_value = jax.vmap(net)(final_obs)
+    _, _, last_value = jax.vmap(net)(jax.vmap(normalize, in_axes=(None, 0))(norm, final_obs))
     return transitions, final_states, last_value, key
 
 

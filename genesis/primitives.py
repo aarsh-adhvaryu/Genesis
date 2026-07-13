@@ -306,12 +306,16 @@ def apply_primitive(state: SearchState, pid: jax.Array, direction: jax.Array, cf
     new_scout_reached = jnp.where(is_scout, s_reached, state.scout_reached)
     new_scout_dist = jnp.where(is_scout, s_dist, state.scout_dist)
 
+    # --- primitive history: push the executed pid to the front (recent-first ring) ---
+    new_history = jnp.concatenate([pid.astype(jnp.int32)[None], state.prim_history[:-1]])
+
     return state.replace(
         agent_pos=fin_pos, visit_counts=fin_vc, energy=fin_energy,
         memory_buffer=new_buffer, mem_head=new_head, mem_count=new_count, mem_cursor=new_cursor,
         heading=new_heading, goal_stack=new_stack, goal_depth=new_depth,
         frontier=new_frontier, visited=new_visited, g_cost=new_g, known=fin_known,
-        scout_reached=new_scout_reached, scout_dist=new_scout_dist, key=new_key,
+        scout_reached=new_scout_reached, scout_dist=new_scout_dist,
+        prim_history=new_history, key=new_key,
     )
 
 
