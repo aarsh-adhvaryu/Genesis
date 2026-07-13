@@ -84,11 +84,23 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   baselines/checkpoints/seeds). Key reframe: sell "resource-rational search (compose vs select)",
   not "machine discovers algorithm". `bench.py` benchmarks the OLD 4-action motor — fix before
   quoting throughput.
-- **Resume here — execute the publication plan, Phase A** (weeks 1-3): topology generators
-  (rooms/corridors/maze + `gen_params` vector), fog + occupancy obs + P8, P10/P11 multi-step,
-  obs/PPO hygiene (primitive-history, 128 hidden, LR anneal, value clip, obs norm, lambda_budget>0),
-  instrumentation (checkpointing, wandb, primitive-call logging, multi-seed runner). Then Phase B:
-  DR baseline -> PAIRED + Robust PLR -> week-6 go/no-go gate (ICLR sprint vs ICML pace).
+- [x] **Phase A.1 topology generators (2026-07-10):** `GenParams` (chex.dataclass; the future
+  adversary's action space) with families 0 random / 1 rooms / 2 maze + knobs (wall_density,
+  n_rooms, door_prob, maze_bias, braid_p). Rooms = n×n grid, lines at floor(i*(size-1)/n), 1-cell
+  door per boundary segment w.p. door_prob. Maze = **binary-tree** perfect maze (recursive division
+  doesn't jit; one vectorized bitmap; carve up w.p. maze_bias else left) — tree property TESTED
+  (E==F-1 + connected). Braid pass (all families) = dead end opens an eligible wall (wall at 1 step,
+  free at 2) w.p. braid_p -> loops; border unbreachable by construction. `cfg.topologies` subset =
+  Exp C holdout mechanism. `generate` splits key -> (k_params, k_build) so episode GenParams are
+  re-derivable. Solvability invariant untouched (agent sampled from R*). 45 tests green; family
+  previews in `runs/topology_*.png`.
+- **Resume here — Phase A.2 (fog of war + occupancy obs + P8 Sensor Burst)**, then P10/P11
+  multi-step, obs/PPO hygiene (primitive-history, 128 hidden, LR anneal, value clip, obs norm,
+  lambda_budget>0, fix bench.py), instrumentation (checkpointing, wandb, primitive-call logging,
+  multi-seed runner). Then Phase B: DR baseline -> PAIRED + Robust PLR -> week-6 go/no-go gate.
+- **KNOWN ISSUE (2026-07-10): GPU invisible in WSL** — `nvidia-smi` fails (NVML: N/A), JAX falls
+  back to CPU. Host-side fix needed (usually `wsl --shutdown` from Windows PowerShell, then reopen;
+  else reinstall/repair the Windows NVIDIA driver). Tests/renders fine on CPU; training needs GPU.
 
 ## Stage 1 build order (one unit at a time; math first, then code; confirm each before next)
 1. **Scaffold** `~/Genesis`: `pyproject.toml` (py3.12, ruff/pytest), `.gitignore` (.venv, __pycache__,

@@ -14,7 +14,7 @@ import pytest
 
 from genesis import env as E
 from genesis.config import EnvConfig
-from genesis.generate import _build, flood_fill_reachable, generate
+from genesis.generate import build_from_params, flood_fill_reachable, generate, make_gen_params
 from genesis.state import SearchState
 
 cfg = EnvConfig()
@@ -92,7 +92,8 @@ def test_borders_are_walls():
 
 def test_density_zero_open_interior():
     """wall_density = 0 => no interior walls; exactly one goal cell."""
-    s = jax.jit(_build, static_argnums=1)(jax.random.PRNGKey(7), cfg, jnp.float32(0.0))
+    p = make_gen_params(topology=0, wall_density=0.0)
+    s = jax.jit(build_from_params, static_argnums=2)(jax.random.PRNGKey(7), p, cfg)
     g = np.asarray(s.grid)
     assert (g[1:-1, 1:-1] == 1).sum() == 0
     assert (g == 2).sum() == 1

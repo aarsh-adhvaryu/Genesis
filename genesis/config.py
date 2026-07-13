@@ -34,6 +34,19 @@ class EnvConfig:
     wall_density_min: float = 0.0
     wall_density_max: float = 0.25
 
+    # --- Topology families (Phase A.1): which families DR samples, and their knob ranges.
+    # 0 random / 1 rooms / 2 maze. Exp C (zero-shot transfer) trains with a SUBSET here and
+    # evaluates on the held-out families. The PAIRED adversary later outputs GenParams directly.
+    topologies: tuple = (0, 1, 2)
+    n_rooms_min: int = 2          # rooms per side (n×n room grid), rooms family
+    n_rooms_max: int = 4          # must stay <= generate._MAX_ROOMS (static unroll bound)
+    door_prob_min: float = 0.6    # P(door per room-pair boundary), rooms family
+    door_prob_max: float = 1.0
+    maze_bias_min: float = 0.25   # P(node carves up) — corridor texture, maze family
+    maze_bias_max: float = 0.75
+    braid_min: float = 0.0        # P(dead end opened into a loop), all families
+    braid_max: float = 0.4
+
     # --- Energy budget + dynamic traversal cost (Stage 2) ---
     base_cost: float = 1.0       # base traversal cost -> dynamic cost = base_cost * (1 + visit_count)
     b0: float = 100.0            # initial energy budget B0
@@ -54,6 +67,13 @@ class EnvConfig:
         assert self.max_steps > 0, "max_steps must be positive"
         # Generation ranges must be a valid sub-interval of [0, 1).
         assert 0.0 <= self.wall_density_min <= self.wall_density_max < 1.0, "bad wall-density range"
+
+        # Topology-family knobs (Phase A.1).
+        assert len(self.topologies) > 0 and set(self.topologies) <= {0, 1, 2}, "bad topology set"
+        assert 2 <= self.n_rooms_min <= self.n_rooms_max <= 4, "n_rooms must be in [2, 4] (unroll bound)"
+        assert 0.0 <= self.door_prob_min <= self.door_prob_max <= 1.0, "bad door-prob range"
+        assert 0.0 < self.maze_bias_min <= self.maze_bias_max < 1.0, "bad maze-bias range"
+        assert 0.0 <= self.braid_min <= self.braid_max <= 1.0, "bad braid range"
 
         # Reward-scaling invariant (roadmap section 6): the goal reward must dwarf the worst
         # possible accumulated cost, or the agent could profit by failing on purpose.
