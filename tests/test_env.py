@@ -62,6 +62,7 @@ def empty_state(agent, goal) -> SearchState:
         frontier=jnp.zeros((H, W), bool).at[agent[0], agent[1]].set(True),
         visited=jnp.zeros((H, W), bool),
         g_cost=jnp.full((H, W), jnp.inf, jnp.float32).at[agent[0], agent[1]].set(0.0),
+        known=jnp.ones((H, W), bool),          # default cfg has fog off -> fully observable
         step_count=jnp.int32(0),
         done=jnp.bool_(False),
         key=jax.random.PRNGKey(0),
@@ -207,15 +208,20 @@ def test_vmap_matches_serial_and_is_independent():
 def test_obs_shape_and_values():
     s = empty_state((3, 4), (5, 5))
     o = np.asarray(jax.jit(E.obs, static_argnums=1)(s, cfg))
-    assert o.shape == (E.obs_size(cfg),) == (4 + cfg.obs_patch**2 + 1 + 3 + 1,)  # +budget +mem +search
-    assert o[4 + cfg.obs_patch**2] == pytest.approx(1.0)  # full budget at start -> ratio 1.0
-    assert o[-1] == pytest.approx(0.0)  # goal not found by the (just-seeded) frontier yet
+    K2, M2 = cfg.obs_patch**2, cfg.occ_crop**2
+    # layout: pos(2) rel_goal(2) patch(K2) budget(1) mem(3) goal_found(1) occ(M2) frac_known(1) goal_known(1)
+    assert o.shape == (E.obs_size(cfg),) == (4 + K2 + 1 + 3 + 1 + M2 + 2,)
+    assert o[4 + K2] == pytest.approx(1.0)             # full budget at start -> ratio 1.0
+    assert o[4 + K2 + 4] == pytest.approx(0.0)         # goal_found: frontier hasn't reached goal yet
+    # last two scalars: fog off (default cfg) -> everything known, goal cell known
+    assert o[-2] == pytest.approx(1.0)                 # frac_known = 1.0 with fog off
+    assert o[-1] == pytest.approx(1.0)                 # goal_known = 1.0 with fog off
     # pos/scale in [0,1)
     assert 0.0 <= o[0] < 1.0 and 0.0 <= o[1] < 1.0
     # relative goal vector = (goal - agent)/scale
     assert o[2] == pytest.approx((5 - 3) / H) and o[3] == pytest.approx((5 - 4) / W)
     # center of the KxK patch is the agent's own cell (empty = 0 here)
-    center = o[4 + (cfg.obs_patch**2) // 2]
+    center = o[4 + K2 // 2]
     assert center == pytest.approx(0.0)
 
 

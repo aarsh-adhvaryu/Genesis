@@ -38,6 +38,8 @@ class SearchState:
     frontier: chex.Array      # (H,W) bool    — discovered-but-unexpanded cells
     visited: chex.Array       # (H,W) bool    — expanded cells
     g_cost: chex.Array        # (H,W) float32 — best known cost-to-reach from the search root (inf=unset)
+    # fog of war (P8 / occupancy obs): cells the agent has sensed. All-True when fog is disabled.
+    known: chex.Array         # (H,W) bool    — sensed cells (accumulated); passive per-step + P8 burst
     step_count: chex.Array    # ()    int32   — steps taken this episode (drives max_steps timeout)
     done: chex.Array          # ()    bool_   — episode finished (reached goal or timed out)
     key: chex.Array           # (2,)  uint32  — per-episode PRNG key (reproducible, vmap-independent)

@@ -137,6 +137,22 @@ def _neighbors(R: jax.Array) -> jax.Array:
     )
 
 
+def reveal_disc(known: jax.Array, center: jax.Array, radius: int, cfg: EnvConfig) -> jax.Array:
+    """Fog reveal (Phase A.2): mark every cell within Chebyshev radius of `center` as known.
+
+        known' = known ∪ { c : max(|c_r − center_r|, |c_c − center_c|) ≤ radius }
+
+    Chebyshev (square) disc to match the square obs patch; `radius` is a static Python int (from
+    cfg), `center` is traced. No line-of-sight: walls inside the square are revealed too (a cheap,
+    vectorized simplification — ray-casting is deferred). Used for both the per-step passive sensor
+    and P8's larger active burst.
+    """
+    rows = jnp.arange(cfg.height)[:, None]
+    cols = jnp.arange(cfg.width)[None, :]
+    cheb = jnp.maximum(jnp.abs(rows - center[0]), jnp.abs(cols - center[1]))
+    return known | (cheb <= radius)
+
+
 def flood_fill_reachable(free: jax.Array, goal_pos: jax.Array, cfg: EnvConfig) -> jax.Array:
     """R* — boolean (H,W) mask of cells that can reach `goal_pos` through `free` cells.
 
@@ -310,6 +326,12 @@ def _finish(key: jax.Array, walls: jax.Array, cfg: EnvConfig) -> SearchState:
     grid = jnp.where(walls, WALL, jnp.int8(0))
     grid = grid.at[goal_pos[0], goal_pos[1]].set(GOAL)
 
+    # --- fog: start knowing only the sensor disc around the agent; all-True when fog is off ---
+    if cfg.fog_enabled:
+        known = reveal_disc(jnp.zeros((H, W), dtype=bool), agent_pos, cfg.sensor_radius, cfg)
+    else:
+        known = jnp.ones((H, W), dtype=bool)
+
     return SearchState(
         grid=grid,
         agent_pos=agent_pos,
@@ -327,6 +349,7 @@ def _finish(key: jax.Array, walls: jax.Array, cfg: EnvConfig) -> SearchState:
         frontier=jnp.zeros((H, W), dtype=bool).at[agent_pos[0], agent_pos[1]].set(True),
         visited=jnp.zeros((H, W), dtype=bool),
         g_cost=jnp.full((H, W), jnp.inf, dtype=jnp.float32).at[agent_pos[0], agent_pos[1]].set(0.0),
+        known=known,
         step_count=jnp.int32(0),
         done=jnp.bool_(False),
         key=key,

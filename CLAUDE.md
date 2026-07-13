@@ -94,13 +94,26 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   Exp C holdout mechanism. `generate` splits key -> (k_params, k_build) so episode GenParams are
   re-derivable. Solvability invariant untouched (agent sampled from R*). 45 tests green; family
   previews in `runs/topology_*.png`.
-- **Resume here — Phase A.2 (fog of war + occupancy obs + P8 Sensor Burst)**, then P10/P11
-  multi-step, obs/PPO hygiene (primitive-history, 128 hidden, LR anneal, value clip, obs norm,
+- [x] **Phase A.2 fog of war + occupancy obs + P8 (2026-07-13):** `SearchState.known` (H,W) bool;
+  opt-in `cfg.fog_enabled` (default OFF => known all-True, fully backward-compatible). Reveal =
+  Chebyshev (square) disc, NO line-of-sight (`generate.reveal_disc`, vectorized). Passive per-step
+  sensor radius 2; **P8 Sensor Burst** = radius-`burst_radius` reveal, flat cost 5, no move (P8 now
+  IMPLEMENTED). Obs gains: fogged KxK patch (unknown -> −1), **9×9 egocentric occupancy crop**
+  {−1 unknown,0 free,1 wall}, frac_known + goal_known scalars. **Goal = COMPASS** (rel_goal always
+  in obs; fog hides walls, not goal direction — user decision). 55 tests green (+10 fog/P8). Fog
+  slice learns 0.6%->~79% (200 upd, GPU) — `runs/fog_curve.png`.
+- **DECISION PENDING for A.3:** do the SEARCH/frontier primitives (P3 A*, P4 RRT; P10 Scout,
+  P11 Commit) operate on the TRUE grid or the `known` map under fog? Today all primitives read
+  `state.grid` (ground truth) — fog is obs-only (matches A.2's literal scope). For the thesis,
+  P3/P4 "searching" a fully-known graph is weak; frontier expansion into UNKNOWN space (known-map)
+  is the meaningful version and is what makes P8->P3 compose. Resolve when P10/P11 land (plan already
+  specs P10 Scout over the *known* map). Surface options before coding A.3.
+- **Resume here — Phase A.3 (P10 Scout Fork + P11 Commit Path, multi-step via inner lax.scan)**,
+  then obs/PPO hygiene (primitive-history, 128 hidden, LR anneal, value clip, obs norm,
   lambda_budget>0, fix bench.py), instrumentation (checkpointing, wandb, primitive-call logging,
   multi-seed runner). Then Phase B: DR baseline -> PAIRED + Robust PLR -> week-6 go/no-go gate.
-- **KNOWN ISSUE (2026-07-10): GPU invisible in WSL** — `nvidia-smi` fails (NVML: N/A), JAX falls
-  back to CPU. Host-side fix needed (usually `wsl --shutdown` from Windows PowerShell, then reopen;
-  else reinstall/repair the Windows NVIDIA driver). Tests/renders fine on CPU; training needs GPU.
+- **GPU: WORKING (2026-07-13)** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti). (Prior WSL NVML
+  outage resolved via `wsl --shutdown`; if it recurs, that's the fix.)
 
 ## Stage 1 build order (one unit at a time; math first, then code; confirm each before next)
 1. **Scaffold** `~/Genesis`: `pyproject.toml` (py3.12, ruff/pytest), `.gitignore` (.venv, __pycache__,

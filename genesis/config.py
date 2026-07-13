@@ -47,6 +47,15 @@ class EnvConfig:
     braid_min: float = 0.0        # P(dead end opened into a loop), all families
     braid_max: float = 0.4
 
+    # --- Fog of war (Phase A.2): partial observability + P8 Sensor Burst ---
+    # OFF by default => `known` is all-True, obs is fully observable, and the existing slice/tests
+    # are unchanged. Turn ON for the fog experiments. Reveal discs are Chebyshev (square), no
+    # line-of-sight (walls don't block sensing within the radius — deferred as future work).
+    fog_enabled: bool = False   # opt-in partial observability
+    sensor_radius: int = 2      # passive reveal radius each step (short-range sensor); == patch radius
+    burst_radius: int = 6       # P8 Sensor Burst active reveal radius (>> sensor_radius)
+    occ_crop: int = 9           # side of the egocentric occupancy crop added to obs (odd)
+
     # --- Energy budget + dynamic traversal cost (Stage 2) ---
     base_cost: float = 1.0       # base traversal cost -> dynamic cost = base_cost * (1 + visit_count)
     b0: float = 100.0            # initial energy budget B0
@@ -74,6 +83,10 @@ class EnvConfig:
         assert 0.0 <= self.door_prob_min <= self.door_prob_max <= 1.0, "bad door-prob range"
         assert 0.0 < self.maze_bias_min <= self.maze_bias_max < 1.0, "bad maze-bias range"
         assert 0.0 <= self.braid_min <= self.braid_max <= 1.0, "bad braid range"
+
+        # Fog knobs (Phase A.2). occ_crop must be odd (centered on the agent); radii non-negative.
+        assert self.occ_crop % 2 == 1, "occ_crop must be odd (centered on the agent)"
+        assert self.sensor_radius >= 0 and self.burst_radius >= self.sensor_radius, "bad fog radii"
 
         # Reward-scaling invariant (roadmap section 6): the goal reward must dwarf the worst
         # possible accumulated cost, or the agent could profit by failing on purpose.

@@ -12,9 +12,9 @@ Energy cost model (roadmap §3 table + §4 dynamic costs):
 Budget masking forbids unaffordable or not-yet-implemented primitives; P0 (Idle, cost 0) is always
 legal so a valid action always exists.
 
-Implemented now: P0 Idle, P1 Motor, P5 Gradient Step (no new subsystems needed). The rest are
-declared for a stable 13-wide head but masked off until their machinery (memory K=16, frontier,
-fog, scout) is built — added one unit at a time.
+Implemented: P0 Idle, P1 Motor, P2 Wall-follow, P3 A*-expand, P4 RRT-frontier, P5 Gradient,
+P6/P7/P9 memory, P8 Sensor Burst (fog reveal), P12 Subgoal. Still masked off: P10 Scout Fork,
+P11 Commit Path (the multi-step primitives) — declared for a stable 13-wide head, added next.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ import jax.numpy as jnp
 
 from genesis.config import EnvConfig
 from genesis.env import DELTAS, WALL, _dest_cell
+from genesis.generate import reveal_disc
 from genesis.state import SearchState, current_target, selected_waypoint
 
 N_PRIMITIVES = 13
@@ -36,11 +37,11 @@ PRIMITIVE_COST = jnp.array(
 # which primitives move the agent into a grid cell (pay the dynamic traversal multiplier)
 _IS_MOVE = jnp.array([0, 1, 1, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0], dtype=bool)
 # which are implemented right now (others are masked out of the action distribution)
-IMPLEMENTED = jnp.array([1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1], dtype=bool)  # +P3,P4
+IMPLEMENTED = jnp.array([1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1], dtype=bool)  # +P3,P4,P8
 
 P0_IDLE, P1_MOTOR, P2_WALLFOLLOW = 0, 1, 2
 P3_EXPAND, P4_FRONTIER, P5_GRADIENT = 3, 4, 5
-P6_WRITE, P7_READ, P9_BACKTRACK, P12_SUBGOAL = 6, 7, 9, 12
+P6_WRITE, P7_READ, P8_SENSOR, P9_BACKTRACK, P12_SUBGOAL = 6, 7, 8, 9, 12
 
 # Right-hand-rule turn tables, indexed by heading (0=up,1=down,2=left,3=right).
 # A right turn (clockwise on screen) cycles up->right->down->left->up.
@@ -184,11 +185,21 @@ def apply_primitive(state: SearchState, pid: jax.Array, direction: jax.Array, cf
     new_g = jnp.where(do_expand, exp_g, state.g_cost)
     new_key = jnp.where(pid == P4_FRONTIER, k_next, state.key)    # only P4 consumes randomness
 
+    # --- P8 Sensor Burst + passive sensing (fog of war) ---
+    # Every step passively reveals the sensor disc around p_next; P8 (non-moving, cost 5) reveals
+    # the larger burst disc instead. No-op when fog is disabled (known stays all-True).
+    if cfg.fog_enabled:
+        passive = reveal_disc(state.known, p_next, cfg.sensor_radius, cfg)
+        burst = reveal_disc(passive, p_next, cfg.burst_radius, cfg)
+        new_known = jnp.where(pid == P8_SENSOR, burst, passive)
+    else:
+        new_known = state.known
+
     return state.replace(
         agent_pos=p_next, visit_counts=visit_counts, energy=state.energy - cost,
         memory_buffer=new_buffer, mem_head=new_head, mem_count=new_count, mem_cursor=new_cursor,
         heading=new_heading, goal_stack=new_stack, goal_depth=new_depth,
-        frontier=new_frontier, visited=new_visited, g_cost=new_g, key=new_key,
+        frontier=new_frontier, visited=new_visited, g_cost=new_g, known=new_known, key=new_key,
     )
 
 

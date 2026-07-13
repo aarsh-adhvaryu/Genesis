@@ -16,7 +16,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from genesis.config import EnvConfig
-from genesis.generate import WALL, generate
+from genesis.generate import WALL, generate, reveal_disc
 from genesis.state import SearchState, current_target, selected_waypoint
 
 # Action -> (drow, dcol). 0=up, 1=down, 2=left, 3=right. (row,col) convention.
@@ -57,7 +57,11 @@ def apply_action(state: SearchState, action: jax.Array, cfg: EnvConfig) -> Searc
     # dynamic cost uses the visit count BEFORE this entry: 1st visit -> base, 2nd -> 2*base, ...
     cost = cfg.base_cost * (1.0 + state.visit_counts[p_next[0], p_next[1]].astype(jnp.float32))
     visit_counts = state.visit_counts.at[p_next[0], p_next[1]].add(1)
-    return state.replace(agent_pos=p_next, visit_counts=visit_counts, energy=state.energy - cost)
+    # passive sensing: reveal the sensor disc around the new position (no-op cost when fog is off)
+    known = reveal_disc(state.known, p_next, cfg.sensor_radius, cfg) if cfg.fog_enabled else state.known
+    return state.replace(
+        agent_pos=p_next, visit_counts=visit_counts, energy=state.energy - cost, known=known
+    )
 
 
 def step(state: SearchState, action: jax.Array, cfg: EnvConfig):
@@ -90,27 +94,36 @@ def reset(key: jax.Array, cfg: EnvConfig) -> SearchState:
 
 
 def obs_size(cfg: EnvConfig) -> int:
-    """Obs length: pos(2)+rel_goal(2)+KxK patch+budget(1)+memory(3)+search goal_found(1)."""
-    return 4 + cfg.obs_patch * cfg.obs_patch + 1 + 3 + 1
+    """Obs length: pos(2)+rel_goal(2)+KxK patch+budget(1)+memory(3)+goal_found(1)
+    + MxM occupancy crop + frac_known(1) + goal_known(1)."""
+    return 4 + cfg.obs_patch * cfg.obs_patch + 1 + 3 + 1 + cfg.occ_crop * cfg.occ_crop + 2
 
 
 def obs(state: SearchState, cfg: EnvConfig) -> jax.Array:
-    """Obs = concat[ pos/scale , (goal-pos)/scale , KxK patch , energy/B0 , mem_rel(2) , has_mem ].
+    """Obs = concat[ pos/scale, rel_goal, KxK patch, energy/B0, mem(3), goal_found,
+                     MxM occupancy crop, frac_known, goal_known ].
 
-    The KxK patch is centered on the agent (grid wall-padded so OOB reads are 'wall'). The budget
-    ratio supports masking-aware decisions; the memory block surfaces the cursor-selected waypoint
-    (relative vector + a have-memory flag) so P6/P7/P9 are actually usable.
+    Compass framing (fog decision): rel_goal is ALWAYS present — fog hides walls, not the goal
+    direction. The KxK patch is centered on the agent (wall-padded); under fog its UNKNOWN cells
+    read as the sentinel -1 (with the default sensor_radius == patch radius the patch is always
+    fully sensed, so this only bites for configs with a shorter sensor). The MxM egocentric
+    occupancy crop is the accumulated map memory: per cell {-1 unknown, 0 free, 1 wall}. When fog
+    is off, `known` is all-True so the patch is unchanged and occupancy is just the true local map.
     """
-    H, W, K = cfg.height, cfg.width, cfg.obs_patch
-    r = K // 2
+    H, W, K, M = cfg.height, cfg.width, cfg.obs_patch, cfg.occ_crop
+    r, rr = K // 2, M // 2
+    ar, ac = state.agent_pos[0], state.agent_pos[1]
     scale = jnp.array([H, W], dtype=jnp.float32)
     pos_norm = state.agent_pos.astype(jnp.float32) / scale
     # goal vector points at the CURRENT target (top P12 subgoal if any, else the final goal)
     rel_goal = (current_target(state) - state.agent_pos).astype(jnp.float32) / scale
-    # pad with WALL so the window is always valid; cell (i,j) -> (i+r, j+r), so a K-window
-    # centered at (i,j) starts at (i, j) in padded coordinates.
-    padded = jnp.pad(state.grid, r, constant_values=WALL)
-    patch = lax.dynamic_slice(padded, (state.agent_pos[0], state.agent_pos[1]), (K, K))
+    # KxK patch: pad grid with WALL and `known` with True (OOB = a known wall). Unknown -> -1.
+    # cell (i,j) -> (i+pad, j+pad), so a window centered at (i,j) starts at (i,j) in padded coords.
+    gpad = jnp.pad(state.grid, r, constant_values=WALL)
+    kpad = jnp.pad(state.known, r, constant_values=True)
+    gp = lax.dynamic_slice(gpad, (ar, ac), (K, K)).astype(jnp.float32)
+    kp = lax.dynamic_slice(kpad, (ar, ac), (K, K))
+    patch = jnp.where(kp, gp, -1.0)
     budget = jnp.array([state.energy / cfg.b0], dtype=jnp.float32)
     # memory: cursor-selected waypoint as a relative vector (zeroed if no memory), + have-memory flag
     sel_pos, has_mem = selected_waypoint(state, cfg.memory_k)
@@ -119,5 +132,11 @@ def obs(state: SearchState, cfg: EnvConfig) -> jax.Array:
     # search progress: has the P3/P4 frontier discovered the goal yet?
     gr, gc = state.goal_pos[0], state.goal_pos[1]
     goal_found = (state.frontier[gr, gc] | state.visited[gr, gc]).astype(jnp.float32)
-    return jnp.concatenate([pos_norm, rel_goal, patch.reshape(-1).astype(jnp.float32), budget,
-                            mem_feat, jnp.array([goal_found])])
+    # accumulated egocentric occupancy crop: {-1 unknown, 0 free, 1 wall}; OOB padded as known wall.
+    occ_full = jnp.where(state.known, (state.grid == WALL).astype(jnp.float32), -1.0)
+    occ_pad = jnp.pad(occ_full, rr, constant_values=1.0)
+    occ = lax.dynamic_slice(occ_pad, (ar, ac), (M, M))
+    frac_known = jnp.array([state.known.mean()], dtype=jnp.float32)
+    goal_known = jnp.array([state.known[gr, gc]], dtype=jnp.float32)
+    return jnp.concatenate([pos_norm, rel_goal, patch.reshape(-1), budget, mem_feat,
+                            jnp.array([goal_found]), occ.reshape(-1), frac_known, goal_known])

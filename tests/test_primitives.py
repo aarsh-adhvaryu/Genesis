@@ -16,9 +16,10 @@ cfg = EnvConfig(height=11, width=11)
 H, W = cfg.height, cfg.width
 
 
-def _state(agent, goal, energy=None, grid=None, heading=0):
+def _state(agent, goal, energy=None, grid=None, heading=0, known=None):
     g = jnp.ones((H, W), jnp.int8).at[1:-1, 1:-1].set(0) if grid is None else grid
     g = g.at[goal[0], goal[1]].set(2)
+    known = jnp.ones((H, W), bool) if known is None else known
     return SearchState(
         grid=g, agent_pos=jnp.array(agent, jnp.int32), goal_pos=jnp.array(goal, jnp.int32),
         visit_counts=jnp.zeros((H, W), jnp.int32),
@@ -30,6 +31,7 @@ def _state(agent, goal, energy=None, grid=None, heading=0):
         frontier=jnp.zeros((H, W), bool).at[agent[0], agent[1]].set(True),
         visited=jnp.zeros((H, W), bool),
         g_cost=jnp.full((H, W), jnp.inf, jnp.float32).at[agent[0], agent[1]].set(0.0),
+        known=known,
         step_count=jnp.int32(0), done=jnp.bool_(False), key=jax.random.PRNGKey(0),
     )
 
@@ -62,8 +64,8 @@ def test_mask_only_implemented_and_p0_always_legal():
     m = np.asarray(P.action_mask(s, cfg))
     assert m.shape == (P.N_PRIMITIVES,)
     assert m[P.P0_IDLE] and m[P.P1_MOTOR] and m[P.P5_GRADIENT]
-    # unimplemented primitives masked off (P8 sensor-burst not built yet)
-    assert not m[8]  # P8 not implemented
+    # unimplemented primitives masked off (P10 Scout / P11 Commit not built yet)
+    assert not m[10] and not m[11]  # P10/P11 multi-step primitives still masked
     # P0 stays legal even with ~zero budget
     s_broke = _state((5, 5), (8, 8), energy=0.0001)
     assert bool(np.asarray(P.action_mask(s_broke, cfg))[P.P0_IDLE])
