@@ -23,6 +23,7 @@ differentiate — lives in the latent z; REINFORCE needs no gradient through the
 
 from __future__ import annotations
 
+import json
 import os
 from typing import NamedTuple
 
@@ -30,13 +31,13 @@ import distrax
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-
+import numpy as np
 import optax
 
 from genesis.config import EnvConfig
 from genesis.env import obs as obs_fn
 from genesis.generate import GenParams, build_from_params
-from genesis.normalizer import init_norm, normalize, update_norm
+from genesis.normalizer import RunningNorm, init_norm, normalize, update_norm
 from genesis.ppo import Batch, PPOConfig, make_optimizer, make_update
 from genesis.primitives import step_primitive
 from genesis.rollout import Transition, _policy, compute_gae
@@ -259,9 +260,43 @@ def adversary_update(adv: Adversary, opt_state, actions: Actions, regret, optimi
     return adv, opt_state, loss
 
 
+def _norm_arrays(prefix, norm):
+    return {f"{prefix}_mean": np.asarray(norm.mean), f"{prefix}_var": np.asarray(norm.var),
+            f"{prefix}_count": np.asarray(norm.count)}
+
+
+def save_paired_state(resume_dir, *, protag, antag, adv, opts, norm_p, norm_a, it, key, meta):
+    """Serialize the FULL PAIRED training state so a crashed/rebooted run can continue exactly:
+    all three players (protag/antag/adv), their optimizer states, both normalizers, the iteration
+    counter and the PRNG key. Written every eval alongside the plain protagonist checkpoint."""
+    os.makedirs(resume_dir, exist_ok=True)
+    eqx.tree_serialise_leaves(os.path.join(resume_dir, "protag.eqx"), protag)
+    eqx.tree_serialise_leaves(os.path.join(resume_dir, "antag.eqx"), antag)
+    eqx.tree_serialise_leaves(os.path.join(resume_dir, "adv.eqx"), adv)
+    eqx.tree_serialise_leaves(os.path.join(resume_dir, "opt.eqx"), opts)   # (opt_p, opt_a, opt_adv)
+    np.savez(os.path.join(resume_dir, "aux.npz"), it=np.int32(it), key=np.asarray(key),
+             **_norm_arrays("np", norm_p), **_norm_arrays("na", norm_a))
+    with open(os.path.join(resume_dir, "meta.json"), "w") as f:
+        json.dump(meta, f, default=list)
+
+
+def load_paired_state(resume_dir, *, protag_sk, antag_sk, adv_sk, opt_sk):
+    """Inverse of save_paired_state, deserialising over freshly-built skeletons. Returns
+    (protag, antag, adv, opts, norm_p, norm_a, it, key)."""
+    protag = eqx.tree_deserialise_leaves(os.path.join(resume_dir, "protag.eqx"), protag_sk)
+    antag = eqx.tree_deserialise_leaves(os.path.join(resume_dir, "antag.eqx"), antag_sk)
+    adv = eqx.tree_deserialise_leaves(os.path.join(resume_dir, "adv.eqx"), adv_sk)
+    opts = eqx.tree_deserialise_leaves(os.path.join(resume_dir, "opt.eqx"), opt_sk)
+    z = np.load(os.path.join(resume_dir, "aux.npz"))
+    norm_p = RunningNorm(jnp.asarray(z["np_mean"]), jnp.asarray(z["np_var"]), jnp.asarray(z["np_count"]))
+    norm_a = RunningNorm(jnp.asarray(z["na_mean"]), jnp.asarray(z["na_var"]), jnp.asarray(z["na_count"]))
+    return protag, antag, adv, opts, norm_p, norm_a, int(z["it"]), jnp.asarray(z["key"])
+
+
 def train_paired(cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, warm_start_ckpt=None,
                  n_envs=256, horizon=32, n_iters=400, warmup_iters=40, adv_lr=1e-2,
-                 eval_every=10, n_eval=256, hidden=128, tag="paired", seed=0, use_wandb=False):
+                 eval_every=10, n_eval=256, hidden=128, tag="paired", seed=0, use_wandb=False,
+                 resume=True):
     """The PAIRED loop. Each iteration: the adversary proposes n_envs maps; protagonist AND antagonist
     each take a PPO update training on those maps; then (after `warmup_iters`) regret is measured and
     the adversary takes a REINFORCE step toward higher-regret maps. Protagonist + antagonist are
@@ -277,6 +312,7 @@ def train_paired(cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, warm_start
 
     obs_dim = obs_size(cfg)
     key = jax.random.PRNGKey(seed)
+    start_iter = 0
 
     # --- protagonist + antagonist: warm-start from the curriculum checkpoint if given ---
     if warm_start_ckpt is not None:
@@ -310,6 +346,18 @@ def train_paired(cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, warm_start
 
     base = os.path.join(RUNS_DIR, tag)
     os.makedirs(base, exist_ok=True)
+    resume_dir = os.path.join(base, "resume")
+    resume_meta = {"obs_dim": obs_dim, "hidden": hidden, "seed": seed,
+                   "env_cfg": __import__("dataclasses").asdict(cfg),
+                   "ppo_cfg": __import__("dataclasses").asdict(ppo_cfg)}
+
+    # --- true resume: continue a crashed/rebooted run from its last full-state snapshot ---
+    if resume and os.path.isdir(resume_dir):
+        protag, antag, adv, (opt_p, opt_a, opt_adv), norm_p, norm_a, start_iter, key = \
+            load_paired_state(resume_dir, protag_sk=protag, antag_sk=antag, adv_sk=adv,
+                              opt_sk=(opt_p, opt_a, opt_adv))
+        print(f"[paired] RESUMING from iter {start_iter} (of {n_iters}) — {resume_dir}")
+
     logger = RunLogger(tag, {"tag": tag, "seed": seed, "warm_start": bool(warm_start_ckpt),
                              "warmup_iters": warmup_iters, "adv_lr": adv_lr},
                        use_wandb=use_wandb, runs_dir=RUNS_DIR)
@@ -327,7 +375,7 @@ def train_paired(cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, warm_start
     print(f"{'iter':>4} | {'protag succ%':>12} | {'regret':>7} | {'adv wall':>8} | {'p_ent':>6} | {'sec':>5}")
     t0 = time.perf_counter()
     hist = []
-    for it in range(1, n_iters + 1):
+    for it in range(start_iter + 1, n_iters + 1):
         key, k_gp, k_p, k_a, k_reg = jax.random.split(key, 5)
         actions, gen_params = sample_actions_batch(adv, k_gp, cfg, n_envs)   # this iter's maps
 
@@ -349,15 +397,20 @@ def train_paired(cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, warm_start
                             "antag_reward": da["mean_reward"]})
             print(f"{it:>4} | {succ*100:>11.1f} | {mean_regret:>7.2f} | {adv_wall:>8.3f} | "
                   f"{float(dp['entropy']):>6.3f} | {time.perf_counter()-t0:>5.1f}", flush=True)
-            # crash-resilient: overwrite the latest protagonist checkpoint every eval, so an
-            # unclean shutdown mid-run loses at most `eval_every` iterations (not the whole run).
+            # crash-resilient: overwrite the plain protagonist checkpoint (for visualize/watch) AND
+            # the full-state resume snapshot every eval, so an unclean shutdown loses <= eval_every
+            # iterations and `python -m genesis.paired` continues exactly where it stopped.
             save_checkpoint(os.path.join(base, "protag_ckpt"), protag, norm_p, hidden=hidden,
                             env_cfg=cfg, ppo_cfg=ppo_cfg, seed=seed, update=it)
+            save_paired_state(resume_dir, protag=protag, antag=antag, adv=adv,
+                              opts=(opt_p, opt_a, opt_adv), norm_p=norm_p, norm_a=norm_a, it=it,
+                              key=key, meta=resume_meta)
 
     logger.close()
     save_checkpoint(os.path.join(base, "protag_ckpt"), protag, norm_p, hidden=hidden, env_cfg=cfg,
                     ppo_cfg=ppo_cfg, seed=seed, update=n_iters)
-    print(f"[paired] done | final protag success {hist[-1][1]*100:.1f}% | saved {base}/protag_ckpt")
+    final = f"{hist[-1][1]*100:.1f}%" if hist else "(already complete)"
+    print(f"[paired] done | final protag success {final} | saved {base}/protag_ckpt")
     return protag, norm_p, adv, hist
 
 

@@ -147,3 +147,52 @@ def test_train_paired_smoke(tmp_path, monkeypatch):
     assert len(hist) == 3
     assert (tmp_path / "paired_smoke" / "protag_ckpt" / "net.eqx").exists()
     assert (tmp_path / "paired_smoke" / "metrics.jsonl").exists()
+
+
+def test_paired_state_roundtrip(tmp_path):
+    """Full-state save/load preserves all three players, iter, and key (the basis of resume)."""
+    import equinox as eqx
+    import optax
+    from genesis.normalizer import init_norm
+    from genesis.ppo import PPOConfig, make_optimizer
+
+    protag, antag = _net(1), _net(2)
+    adv = PA.make_adversary(cfg, jax.random.PRNGKey(0))
+    adv = eqx_set_topo(adv, jnp.array([2.0, -1.0, 0.5]))          # non-trivial adversary
+    opt = make_optimizer(PPOConfig(), None)
+    opt_p, opt_a = opt.init(eqx.filter(protag, eqx.is_array)), opt.init(eqx.filter(antag, eqx.is_array))
+    adv_opt = optax.adam(1e-2)
+    opt_adv = adv_opt.init(eqx.filter(adv, eqx.is_array))
+    norm_p = init_norm(obs_size(cfg))._replace(mean=jnp.ones(obs_size(cfg)) * 0.3)
+    norm_a = init_norm(obs_size(cfg))
+    key = jax.random.PRNGKey(77)
+
+    d = str(tmp_path / "resume")
+    PA.save_paired_state(d, protag=protag, antag=antag, adv=adv, opts=(opt_p, opt_a, opt_adv),
+                         norm_p=norm_p, norm_a=norm_a, it=13, key=key, meta={"hidden": 16})
+    p2, a2, adv2, opts2, np2, na2, it2, key2 = PA.load_paired_state(
+        d, protag_sk=_net(9), antag_sk=_net(9), adv_sk=PA.make_adversary(cfg, jax.random.PRNGKey(5)),
+        opt_sk=(opt_p, opt_a, opt_adv))
+
+    o = jax.random.normal(jax.random.PRNGKey(3), (obs_size(cfg),))
+    assert np.allclose(p2(o)[0], protag(o)[0]) and np.allclose(a2(o)[0], antag(o)[0])
+    assert np.allclose(np.asarray(adv2.topo_logits), np.asarray(adv.topo_logits))
+    assert np.allclose(np.asarray(np2.mean), 0.3)
+    assert it2 == 13 and np.array_equal(np.asarray(key2), np.asarray(key))
+
+
+def test_train_paired_resumes_from_snapshot(tmp_path, monkeypatch):
+    """Run 2 iters, then resume to 4 — the second call must CONTINUE (iters 3-4), not restart."""
+    import genesis.instrument as I
+    import genesis.train as T
+    monkeypatch.setattr(I, "RUNS_DIR", str(tmp_path))
+    monkeypatch.setattr(T, "RUNS_DIR", str(tmp_path))
+    small = EnvConfig(height=11, width=11, max_steps=20, r_goal=5.0, shaping_coef=0.1)
+    kw = dict(warm_start_ckpt=None, n_envs=8, horizon=4, warmup_iters=1, eval_every=1, n_eval=8,
+              hidden=16, tag="paired_resume", seed=0)
+    PA.train_paired(small, n_iters=2, **kw)                       # writes resume snapshot at it=2
+    _, _, _, hist2 = PA.train_paired(small, n_iters=4, **kw)      # must resume from it=2
+    assert [h[0] for h in hist2] == [3, 4]                        # only the remaining iters ran
+    import json as _json
+    meta = _json.loads((tmp_path / "paired_resume" / "protag_ckpt" / "meta.json").read_text())
+    assert meta["update"] == 4
