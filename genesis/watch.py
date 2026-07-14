@@ -85,10 +85,24 @@ class _Live:
         with self._lock:
             if not self._maybe_reload():
                 return None
-            states, _ = rollout_states(self._net, self._norm, self._cfg,
-                                       jax.random.PRNGKey(int(time.time() * 1000) & 0x7fffffff))
+            # A random maze can spawn the agent right next to the goal -> a trivial 3-step solve that
+            # looks like "nothing happened". Search a few mazes and show a REPRESENTATIVE one: prefer
+            # a SOLVED episode where the agent actually travelled a distance; else the longest attempt.
+            base = int(time.time() * 1000) & 0x7fffffff
+            best = None
+            for t in range(6):
+                cand, reached = rollout_states(self._net, self._norm, self._cfg,
+                                               jax.random.PRNGKey((base + t) & 0x7fffffff))
+                s0 = cand[0]
+                dist = int(abs(s0.agent_pos[0] - s0.goal_pos[0]) + abs(s0.agent_pos[1] - s0.goal_pos[1]))
+                # rank: solved-and-not-trivial first, then by distance travelled
+                score = (1 if (reached and dist >= 8) else 0, dist)
+                if best is None or score > best[0]:
+                    best = (score, cand, reached, dist)
+            _, states, reached, dist = best
             fog = self.fog and self._cfg.fog_enabled
-            tag = f"{self._cfg.height}x{self._cfg.width}{' fog' if self._cfg.fog_enabled else ''}"
+            grid = f"{self._cfg.height}x{self._cfg.width}{' fog' if self._cfg.fog_enabled else ''}"
+            tag = f"{grid} · start {dist} away · {'SOLVED' if reached else 'searching'} in {len(states) - 1}"
             return episode_gif_bytes(states, fps=6, show_fog=fog, title=tag)
 
     def status(self):
