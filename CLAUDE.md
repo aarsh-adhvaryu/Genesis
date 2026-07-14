@@ -122,11 +122,25 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   now benchmarks `step_primitive` (all-13, incl. P10/P11 scans). 68 tests green (+5: normalizer, GAE,
   train-step smoke, history). NOTE: obs is much wider now (~600+ dims: +208 history +81 occ) — trains
   fine in the smoke; **user runs the real training** (`python -m genesis.train`) to confirm the curve.
-- **Resume here — Phase A.5 instrumentation:** checkpointing (`eqx.tree_serialise_leaves` for net +
-  save `RunningNorm` + PPOConfig), wandb logging, **per-episode primitive-call logging** to
-  compressed arrays (feeds Exp B mining — `prim_history` gives the raw material), multi-seed runner
-  (>=5 headline / >=3 ablation). Then Phase B: DR baseline -> PAIRED + Robust PLR -> week-6 go/no-go.
-- **GPU: WORKING (2026-07-13)** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti). (Prior WSL NVML
+- [x] **Phase A.5 instrumentation (2026-07-14):** new `genesis/instrument.py` — (1) **checkpointing**
+  (`save/load_checkpoint`: `eqx.tree_serialise_leaves` net + `norm.npz` RunningNorm + `meta.json` with
+  obs_dim/hidden/seed/update/env_cfg/ppo_cfg -> fully rebuildable skeleton); (2) **RunLogger**
+  offline-first JSONL (`runs/<tag>/metrics.jsonl` + `config.json`) with an OPT-IN wandb mirror
+  (`use_wandb=True`; degrades gracefully if pkg/login missing — user chose both local+flag);
+  (3) **primitive-call logging** (`collect_primitive_episodes` -> per-step (prim,dir,done,reward)
+  (T,N) over GREEDY episodes -> `save_primitive_log` compressed .npz = Exp B input); (4)
+  **`multi_seed_run`** (train_run across seeds, per-seed ckpt + primitive-log, aggregate greedy
+  success as mean±95% CI -> `aggregate.json` + `aggregate_curve.png`). `train_run` gained a
+  duck-typed `logger=` param only (train.py stays decoupled from instrument.py). 74 tests green
+  (+6: ckpt round-trip, logger, primitive-log, CI math, 2-seed multi_seed smoke).
+- **Resume here — Phase B: (1) DR baseline** at 32×32 across all topologies + fog (also the
+  "no-adversary" ablation), multi-seed via `multi_seed_run`; **(2) PAIRED** (`paired.py`: Antagonist
+  + Adversary over `GenParams`, regret objective) + **Robust PLR** (regret-scored level replay);
+  **(3) composition-forcing eval maps** (spiral traps / parallel dead-ends) for the **week-6 go/no-go**
+  gate. NOTE for Phase B / A.3-followup: search primitives (P3/P4/P10/P11) plan over the **known**
+  map with unknown=**passable** (freespace assumption, user decision — "like Google Maps finding the
+  best route", discover walls on arrival); reactive movers (P1/P2/P5) read the true grid.
+- **GPU: WORKING (2026-07-14)** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti). (Prior WSL NVML
   outage resolved via `wsl --shutdown`; if it recurs, that's the fix.)
 
 ## Stage 1 build order (one unit at a time; math first, then code; confirm each before next)

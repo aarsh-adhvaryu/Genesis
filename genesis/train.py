@@ -107,9 +107,12 @@ def run_greedy_episode(net, env_cfg: EnvConfig, key, max_steps: int, norm):
 
 
 def train_run(env_cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, n_envs=256, horizon=32,
-              n_updates=300, eval_every=10, n_eval=512, hidden=128, anneal_lr=True, tag="slice", seed=0):
+              n_updates=300, eval_every=10, n_eval=512, hidden=128, anneal_lr=True, tag="slice", seed=0,
+              logger=None):
     """Run the PPO loop on `env_cfg`; log greedy success; save runs/<tag>_curve.png + trajectory.
 
+    `logger` (optional, duck-typed) receives `.log(update, metrics_dict)` at each eval — used by
+    instrument.RunLogger for JSONL/wandb without coupling train.py to that module.
     Returns (net, norm, hist_upd, hist_succ). Reusable across configs (slice, scaled, primitives, ...).
     """
     os.makedirs(RUNS_DIR, exist_ok=True)
@@ -139,9 +142,14 @@ def train_run(env_cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, n_envs=25
             key, k_eval = jax.random.split(key)
             succ = float(evaluate(net, k_eval, norm))
             hist_upd.append(i); hist_succ.append(succ)
+            elapsed = time.perf_counter() - t0
             print(f"{i:>4} | {succ*100:>14.1f}% | {float(diag['mean_step_reward']):>8.3f} | "
                   f"{float(diag['entropy']):>7.3f} | {float(diag['approx_kl']):>7.4f} | "
-                  f"{time.perf_counter()-t0:>5.1f}")
+                  f"{elapsed:>5.1f}")
+            if logger is not None:
+                logger.log(i, {"greedy_success": succ, "mean_step_reward": diag["mean_step_reward"],
+                               "entropy": diag["entropy"], "approx_kl": diag["approx_kl"],
+                               "loss": diag["loss"], "sec": elapsed})
 
     # --- learning curve (greedy success %) ---
     import matplotlib
