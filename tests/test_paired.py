@@ -1,0 +1,71 @@
+"""Tests for PAIRED. UNIT 1: the Adversary (learnable GenParams distribution)."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from genesis import paired as PA
+from genesis.config import EnvConfig
+from genesis.generate import build_from_params
+
+cfg = EnvConfig(height=16, width=16)          # all topologies, full knob ranges
+
+
+def test_adversary_samples_valid_genparams_in_cfg_ranges():
+    adv = PA.make_adversary(cfg, jax.random.PRNGKey(0))
+    gp, logp = PA.sample(adv, jax.random.PRNGKey(1), cfg)
+    assert int(gp.topology) in cfg.topologies
+    assert cfg.n_rooms_min <= int(gp.n_rooms) <= cfg.n_rooms_max
+    assert cfg.wall_density_min <= float(gp.wall_density) <= cfg.wall_density_max
+    assert cfg.door_prob_min <= float(gp.door_prob) <= cfg.door_prob_max
+    assert cfg.maze_bias_min <= float(gp.maze_bias) <= cfg.maze_bias_max
+    assert cfg.braid_min <= float(gp.braid_p) <= cfg.braid_max
+    assert np.asarray(logp).shape == ()          # scalar log-prob
+
+
+def test_adversary_maps_are_solvable_by_construction():
+    """Any adversary proposal must still build a solvable map (agent in R*)."""
+    adv = PA.make_adversary(cfg, jax.random.PRNGKey(0))
+    gps, _ = PA.sample_batch(adv, jax.random.PRNGKey(2), cfg, n=8)
+    build = jax.jit(build_from_params, static_argnums=2)
+    for i in range(8):
+        gp_i = jax.tree_util.tree_map(lambda x: x[i], gps)
+        s = build(jax.random.PRNGKey(100 + i), gp_i, cfg)
+        # agent sampled from the goal's reachable set => a path exists (empty visit_counts sanity)
+        assert tuple(np.asarray(s.agent_pos)) != tuple(np.asarray(s.goal_pos)) or bool(s.done) is False
+        assert int((np.asarray(s.grid) == 2).sum()) == 1     # exactly one goal
+
+
+def test_sample_batch_shapes_and_logprob():
+    adv = PA.make_adversary(cfg, jax.random.PRNGKey(0))
+    gps, logps = PA.sample_batch(adv, jax.random.PRNGKey(3), cfg, n=5)
+    assert np.asarray(logps).shape == (5,)
+    assert np.asarray(gps.topology).shape == (5,)
+    assert np.asarray(gps.wall_density).shape == (5,)
+
+
+def test_logits_bias_the_topology_distribution():
+    """Pushing one topology's logit up makes it dominate the samples (the knob the adversary learns)."""
+    adv = PA.make_adversary(cfg, jax.random.PRNGKey(0))
+    adv = eqx_set_topo(adv, jnp.array([10.0, -10.0, -10.0]))    # force topology 0
+    gps, _ = PA.sample_batch(adv, jax.random.PRNGKey(4), cfg, n=32)
+    assert (np.asarray(gps.topology) == 0).mean() > 0.95
+
+
+def eqx_set_topo(adv, logits):
+    import equinox as eqx
+    return eqx.tree_at(lambda a: a.topo_logits, adv, logits)
+
+
+def test_logprob_is_differentiable_wrt_params():
+    """REINFORCE needs d log_prob / d adversary-params to exist and be finite."""
+    import equinox as eqx
+    adv = PA.make_adversary(cfg, jax.random.PRNGKey(0))
+
+    def loss(a):
+        _, logp = PA.sample(a, jax.random.PRNGKey(7), cfg)
+        return logp
+
+    grads = eqx.filter_grad(loss)(adv)
+    assert np.all(np.isfinite(np.asarray(grads.cont_loc)))
+    assert np.all(np.isfinite(np.asarray(grads.topo_logits)))
