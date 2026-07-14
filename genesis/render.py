@@ -17,26 +17,56 @@ from matplotlib.colors import ListedColormap  # noqa: E402
 
 from genesis.state import SearchState
 
-# index -> color: 0 empty, 1 wall, 2 goal, 3 agent, 4 trail (visited cell)
-_CMAP = ListedColormap(["#ffffff", "#333333", "#2ca02c", "#d62728", "#aad4ff"])
+# index -> color: 0 empty, 1 wall, 2 goal, 3 agent, 4 trail (visited), 5 fog (unknown-to-agent)
+_CMAP = ListedColormap(["#ffffff", "#333333", "#2ca02c", "#d62728", "#aad4ff", "#c8c8c8"])
 
 
-def draw_grid(state: SearchState, ax, title: str | None = None, show_trail: bool = False) -> None:
+def draw_grid(state: SearchState, ax, title: str | None = None, show_trail: bool = False,
+              show_fog: bool = False) -> None:
     """Draw one (unbatched) SearchState onto a matplotlib axis.
 
     show_trail=True shades cells with visit_count>0 (the agent's path) in light blue.
+    show_fog=True renders the AGENT'S-EYE VIEW: cells it hasn't sensed (known==False) are drawn as
+    grey fog, so an episode replay shows the map revealing as the agent explores. The goal is always
+    shown (the compass reveals its direction) and the agent/trail draw on top.
     """
     g = np.asarray(state.grid).astype(int).copy()
+    if show_fog:
+        known = np.asarray(state.known)
+        g[(~known) & (g != 2)] = 5  # fog over unsensed cells; keep the goal marker visible
     if show_trail:
         visited = np.asarray(state.visit_counts) > 0
         g[(visited) & (g == 0)] = 4  # trail only over empty cells (don't hide walls/goal)
     ar, ac = (int(x) for x in np.asarray(state.agent_pos))
     g[ar, ac] = 3  # agent drawn on top (overrides empty/goal cell underneath)
-    ax.imshow(g, cmap=_CMAP, vmin=0, vmax=4, interpolation="nearest")
+    ax.imshow(g, cmap=_CMAP, vmin=0, vmax=5, interpolation="nearest")
     ax.set_xticks([])
     ax.set_yticks([])
     if title:
         ax.set_title(title, fontsize=9)
+
+
+def animate_states(states: list, out_path: str, *, fps: int = 6, show_trail: bool = True,
+                   show_fog: bool = False, title: str | None = None) -> str:
+    """Write a list of per-step (unbatched) SearchStates to an animated GIF (WSL-friendly, no ffmpeg).
+
+    Each frame is one step of an episode — watch the agent move through the maze (and, with
+    show_fog, watch the map reveal). Uses matplotlib's PillowWriter (Pillow only).
+    """
+    from matplotlib.animation import FuncAnimation, PillowWriter
+
+    fig, ax = plt.subplots(figsize=(5, 5))
+
+    def frame(i):
+        ax.clear()
+        t = f"{title + ' — ' if title else ''}step {i}/{len(states) - 1}"
+        draw_grid(states[i], ax, title=t, show_trail=show_trail, show_fog=show_fog)
+        return []
+
+    anim = FuncAnimation(fig, frame, frames=len(states), blit=False)
+    anim.save(out_path, writer=PillowWriter(fps=fps))
+    plt.close(fig)
+    return out_path
 
 
 def save_grid(state: SearchState, path: str, title: str | None = None, show_trail: bool = False) -> str:
