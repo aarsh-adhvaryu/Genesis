@@ -1,0 +1,178 @@
+"""watch.py — LIVE browser dashboard for a training run. No files pile up, no wandb.
+
+Start it in a second terminal while PAIRED (or any run) trains; it reads the checkpoint that training
+overwrites every few iters and shows, in your browser, the CURRENT agent solving fresh mazes plus the
+live learning curve. The page auto-refreshes, so you watch the bot improve in real time.
+
+  python -m genesis.watch                                   # defaults to runs/paired/protag_ckpt
+  python -m genesis.watch runs/paired/protag_ckpt --fog
+  python -m genesis.watch runs/curriculum/rung4_ckpt --fog --port 8000
+  python -m genesis.watch ... --host 0.0.0.0                # also reachable from other devices on wifi
+
+Then open http://localhost:8000 . Nothing is written to disk — episodes are rendered in memory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import jax
+
+from genesis.instrument import load_checkpoint
+from genesis.render import episode_gif_bytes
+from genesis.visualize import _cfg_from_meta, rollout_states
+
+_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GENESIS — live</title>
+<style>
+ body{{background:#111;color:#eee;font-family:system-ui,sans-serif;margin:0;padding:24px;text-align:center}}
+ h1{{font-weight:600;letter-spacing:.02em}} .sub{{color:#9aa;margin-top:-8px}}
+ .row{{display:flex;gap:24px;justify-content:center;flex-wrap:wrap;margin-top:16px}}
+ .card{{background:#1b1b1b;border:1px solid #333;border-radius:12px;padding:14px}}
+ img{{border-radius:8px;background:#000;max-width:92vw}} .k{{color:#7fd1a0}} #status{{margin-top:10px;color:#bcd}}
+</style></head><body>
+ <h1>GENESIS — watching the bot</h1>
+ <div class="sub">{ckpt} · refreshes every {every}s · rendered in memory (nothing saved)</div>
+ <div id="status">connecting…</div>
+ <div class="row">
+   <div class="card"><div>current agent solving a fresh maze</div><img id="ep" width="440" height="440"></div>
+   <div class="card"><div>learning curve</div><img id="cv" width="440" height="330"></div>
+ </div>
+<script>
+ const every={every};
+ function bust(u){{return u+'?t='+Date.now();}}
+ function refresh(){{
+   document.getElementById('ep').src=bust('/episode.gif');
+   document.getElementById('cv').src=bust('/curve.png');
+   fetch(bust('/status')).then(r=>r.json()).then(d=>{{
+     document.getElementById('status').innerHTML =
+       'iter <span class=k>'+(d.update??'—')+'</span> · protagonist success <span class=k>'+
+       (d.success!=null?(100*d.success).toFixed(1)+'%':'—')+'</span> · mean regret <span class=k>'+
+       (d.regret!=null?d.regret.toFixed(2):'—')+'</span>';
+   }}).catch(()=>{{document.getElementById('status').innerText='waiting for a checkpoint…';}});
+ }}
+ refresh(); setInterval(refresh, every*1000);
+</script></body></html>"""
+
+
+class _Live:
+    """Loads the checkpoint and reloads it whenever training overwrites it (by net.eqx mtime)."""
+
+    def __init__(self, ckpt, fog):
+        self.ckpt, self.fog = ckpt, fog
+        self.metrics = os.path.join(os.path.dirname(ckpt.rstrip("/")), "metrics.jsonl")
+        self._mtime = None
+        self._net = self._norm = self._cfg = self._meta = None
+        self._lock = threading.Lock()
+
+    def _maybe_reload(self):
+        p = os.path.join(self.ckpt, "net.eqx")
+        if not os.path.exists(p):
+            return False
+        mt = os.path.getmtime(p)
+        if mt != self._mtime:
+            self._net, self._norm, self._meta = load_checkpoint(self.ckpt)
+            self._cfg = _cfg_from_meta(self._meta)
+            self._mtime = mt
+        return True
+
+    def episode_gif(self):
+        with self._lock:
+            if not self._maybe_reload():
+                return None
+            states, _ = rollout_states(self._net, self._norm, self._cfg,
+                                       jax.random.PRNGKey(int(time.time() * 1000) & 0x7fffffff))
+            fog = self.fog and self._cfg.fog_enabled
+            tag = f"{self._cfg.height}x{self._cfg.width}{' fog' if self._cfg.fog_enabled else ''}"
+            return episode_gif_bytes(states, fps=6, show_fog=fog, title=tag)
+
+    def status(self):
+        upd = self._meta.get("update") if self._meta else None
+        succ = reg = None
+        if os.path.exists(self.metrics):
+            try:
+                last = json.loads(open(self.metrics).read().strip().splitlines()[-1])
+                succ = last.get("protag_success", last.get("greedy_success"))
+                reg = last.get("mean_regret")
+                upd = last.get("step", upd)
+            except Exception:
+                pass
+        return {"update": upd, "success": succ, "regret": reg}
+
+    def curve_png(self):
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        xs, ys = [], []
+        if os.path.exists(self.metrics):
+            for line in open(self.metrics):
+                try:
+                    d = json.loads(line)
+                    y = d.get("protag_success", d.get("greedy_success"))
+                    if y is not None:
+                        xs.append(d.get("step", len(xs))); ys.append(100 * y)
+                except Exception:
+                    pass
+        fig, ax = plt.subplots(figsize=(5, 3.6))
+        ax.plot(xs, ys, "-o", color="#2ca02c", ms=3)
+        ax.set_xlabel("iter"); ax.set_ylabel("protagonist success %"); ax.set_ylim(0, 100)
+        ax.grid(alpha=0.3); fig.tight_layout()
+        buf = io.BytesIO(); fig.savefig(buf, format="png", dpi=90); plt.close(fig)
+        return buf.getvalue()
+
+
+def _handler(live, every):
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):  # quiet
+            pass
+
+        def _send(self, body, ctype):
+            self.send_response(200); self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = self.path.split("?")[0]
+            if path == "/":
+                self._send(_PAGE.format(ckpt=live.ckpt, every=every).encode(), "text/html")
+            elif path == "/episode.gif":
+                gif = live.episode_gif()
+                if gif is None:
+                    self._send(b"", "image/gif")
+                else:
+                    self._send(gif, "image/gif")
+            elif path == "/curve.png":
+                self._send(live.curve_png(), "image/png")
+            elif path == "/status":
+                self._send(json.dumps(live.status()).encode(), "application/json")
+            else:
+                self.send_response(404); self.end_headers()
+    return H
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ckpt", nargs="?", default="runs/paired/protag_ckpt")
+    ap.add_argument("--fog", action="store_true")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--every", type=int, default=8, help="page refresh seconds")
+    args = ap.parse_args()
+
+    live = _Live(args.ckpt, args.fog)
+    server = ThreadingHTTPServer((args.host, args.port), _handler(live, args.every))
+    url = f"http://{'localhost' if args.host in ('127.0.0.1', '0.0.0.0') else args.host}:{args.port}"
+    print(f"GENESIS live dashboard: {url}   (watching {args.ckpt}; Ctrl-C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+
+
+if __name__ == "__main__":
+    main()

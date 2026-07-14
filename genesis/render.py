@@ -69,6 +69,40 @@ def animate_states(states: list, out_path: str, *, fps: int = 6, show_trail: boo
     return out_path
 
 
+def episode_gif_bytes(states: list, *, fps: int = 6, show_trail: bool = True,
+                      show_fog: bool = False, title: str | None = None, max_frames: int = 60) -> bytes:
+    """Render an episode to GIF BYTES in memory (no file) — for the live web dashboard.
+
+    Frames are subsampled to <= max_frames so long episodes stay snappy. Uses PIL directly
+    (each matplotlib frame -> PNG -> PIL image -> assembled GIF), so nothing touches disk.
+    """
+    import io
+
+    from PIL import Image
+
+    idx = list(range(len(states)))
+    if len(idx) > max_frames:  # even subsample, always keep the last (final) frame
+        step = len(idx) / max_frames
+        idx = sorted({int(i * step) for i in range(max_frames)} | {len(states) - 1})
+
+    imgs = []
+    for i in idx:
+        fig, ax = plt.subplots(figsize=(4.5, 4.5))
+        draw_grid(states[i], ax, title=f"{(title + ' — ') if title else ''}step {i}/{len(states) - 1}",
+                  show_trail=show_trail, show_fog=show_fog)
+        fig.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=85)
+        plt.close(fig)
+        buf.seek(0)
+        imgs.append(Image.open(buf).convert("RGB"))
+
+    out = io.BytesIO()
+    imgs[0].save(out, format="GIF", save_all=True, append_images=imgs[1:],
+                 duration=int(1000 / max(fps, 1)), loop=0)
+    return out.getvalue()
+
+
 def save_grid(state: SearchState, path: str, title: str | None = None, show_trail: bool = False) -> str:
     """Render a single state to `path` (PNG). Returns the path."""
     fig, ax = plt.subplots(figsize=(4, 4))
