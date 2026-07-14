@@ -101,3 +101,49 @@ def test_regret_is_nonnegative_and_shapes():
         assert out[k].shape == (8,)
     assert np.all(np.asarray(out["regret"]) >= 0.0)               # max(0, .)
     assert set(np.unique(np.asarray(out["succ_p"]))).issubset({0.0, 1.0})
+
+
+# --------------------------------------------------------------------------- UNIT 3: training loop
+def test_paired_rollout_resets_to_adversary_maps_and_shapes():
+    from genesis.normalizer import init_norm
+    net, norm = _net(1), init_norm(obs_size(cfg))
+    adv = PA.make_adversary(cfg, jax.random.PRNGKey(0))
+    _, gps = PA.sample_actions_batch(adv, jax.random.PRNGKey(2), cfg, 8)
+    states = jax.vmap(
+        __import__("genesis.generate", fromlist=["build_from_params"]).build_from_params,
+        in_axes=(0, 0, None))(jax.random.split(jax.random.PRNGKey(3), 8), gps, cfg)
+    trans, final, last_v, _ = PA.collect_rollout_paired(net, states, gps, jax.random.PRNGKey(4),
+                                                        cfg, horizon=6, norm=norm)
+    assert trans.obs.shape[0] == 6 and trans.obs.shape[1] == 8     # (T, N, obs)
+    assert last_v.shape == (8,)
+
+
+def test_adversary_update_raises_logprob_of_high_regret_maps():
+    """One REINFORCE step must increase the summed log-prob of the maps that had above-mean regret."""
+    adv = PA.make_adversary(cfg, jax.random.PRNGKey(0))
+    actions, _ = PA.sample_actions_batch(adv, jax.random.PRNGKey(1), cfg, 16)
+    regret = jnp.arange(16, dtype=jnp.float32)                      # maps 8..15 are above mean
+    import optax
+    opt = optax.adam(0.1)
+    opt_state = opt.init(__import__("equinox").filter(adv, __import__("equinox").is_array))
+    new_adv, _, loss = PA.adversary_update(adv, opt_state, actions, regret, opt)
+    lp_before = jax.vmap(PA.log_prob_actions, in_axes=(None, 0))(adv, actions)
+    lp_after = jax.vmap(PA.log_prob_actions, in_axes=(None, 0))(new_adv, actions)
+    high = np.asarray(regret) > np.asarray(regret).mean()
+    assert np.asarray(lp_after)[high].sum() > np.asarray(lp_before)[high].sum()
+    assert np.isfinite(float(loss))
+
+
+def test_train_paired_smoke(tmp_path, monkeypatch):
+    """Tiny end-to-end PAIRED (fresh init, 3 iters): runs all three updates, logs, checkpoints."""
+    import genesis.instrument as I
+    import genesis.train as T
+    monkeypatch.setattr(I, "RUNS_DIR", str(tmp_path))
+    monkeypatch.setattr(T, "RUNS_DIR", str(tmp_path))
+    small = EnvConfig(height=11, width=11, max_steps=20, r_goal=5.0, shaping_coef=0.1)  # ratio 25 ok
+    protag, norm, adv, hist = PA.train_paired(
+        small, warm_start_ckpt=None, n_envs=8, horizon=4, n_iters=3, warmup_iters=1,
+        eval_every=1, n_eval=8, hidden=16, tag="paired_smoke", seed=0)
+    assert len(hist) == 3
+    assert (tmp_path / "paired_smoke" / "protag_ckpt" / "net.eqx").exists()
+    assert (tmp_path / "paired_smoke" / "metrics.jsonl").exists()

@@ -23,14 +23,23 @@ differentiate — lives in the latent z; REINFORCE needs no gradient through the
 
 from __future__ import annotations
 
+import os
+from typing import NamedTuple
+
 import distrax
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 
+import optax
+
 from genesis.config import EnvConfig
+from genesis.env import obs as obs_fn
 from genesis.generate import GenParams, build_from_params
+from genesis.normalizer import init_norm, normalize, update_norm
+from genesis.ppo import Batch, PPOConfig, make_optimizer, make_update
 from genesis.primitives import step_primitive
+from genesis.rollout import Transition, _policy, compute_gae
 from genesis.train import _greedy_action
 
 # the 4 continuous knobs, in order, with the cfg (min,max) attr names that bound each one
@@ -74,39 +83,66 @@ def _squash(z: jax.Array, lo: float, hi: float) -> jax.Array:
     return lo + (hi - lo) * jax.nn.sigmoid(z)
 
 
-def sample(adv: Adversary, key: jax.Array, cfg: EnvConfig):
-    """Sample one GenParams from the adversary. Returns (GenParams, log_prob scalar).
+class Actions(NamedTuple):
+    """The adversary's raw sampled action — held FIXED when we later differentiate its log-prob.
 
-    log_prob is the score-function log-density of the sampled (topology, n_rooms, latent z) — the
-    quantity REINFORCE weights by regret. vmap over a batch of keys to propose many maps at once.
-    """
-    k_t, k_n, k_c = jax.random.split(key, 3)
+    (Critical for correct REINFORCE: the continuous latent z is reparameterized, so re-sampling it
+    under the gradient would give a pathwise gradient, not the score-function one. We sample once,
+    treat z as a constant, and differentiate log_prob_actions w.r.t. the adversary params only.)"""
 
-    topo_dist = distrax.Categorical(logits=adv.topo_logits)
-    ti = topo_dist.sample(seed=k_t)
-    topology = jnp.asarray(cfg.topologies, dtype=jnp.int32)[ti]
+    ti: jax.Array   # () topology index into cfg.topologies
+    ni: jax.Array   # () n_rooms index (0 -> n_rooms_min)
+    z: jax.Array    # (4,) continuous latent for the knobs
 
-    nroom_dist = distrax.Categorical(logits=adv.nroom_logits)
-    ni = nroom_dist.sample(seed=k_n)
-    n_rooms = (cfg.n_rooms_min + ni).astype(jnp.int32)
 
-    scale = jnp.exp(adv.cont_log_scale)
-    cont_dist = distrax.Normal(adv.cont_loc, scale)
-    z = cont_dist.sample(seed=k_c)                       # (4,) latent
-    knobs = {name: _squash(z[i], getattr(cfg, lo), getattr(cfg, hi))
+def _genparams_from_actions(actions: Actions, cfg: EnvConfig) -> GenParams:
+    """Deterministically build a (bounded, solvable) GenParams from a raw action."""
+    knobs = {name: _squash(actions.z[i], getattr(cfg, lo), getattr(cfg, hi))
              for i, (name, (lo, hi)) in enumerate(zip(_CONT_KNOBS, _CONT_RANGES))}
+    return GenParams(
+        topology=jnp.asarray(cfg.topologies, dtype=jnp.int32)[actions.ti],
+        n_rooms=(cfg.n_rooms_min + actions.ni).astype(jnp.int32),
+        wall_density=knobs["wall_density"], door_prob=knobs["door_prob"],
+        maze_bias=knobs["maze_bias"], braid_p=knobs["braid_p"],
+    )
 
-    gp = GenParams(topology=topology, n_rooms=n_rooms,
-                   wall_density=knobs["wall_density"], door_prob=knobs["door_prob"],
-                   maze_bias=knobs["maze_bias"], braid_p=knobs["braid_p"])
-    log_prob = topo_dist.log_prob(ti) + nroom_dist.log_prob(ni) + cont_dist.log_prob(z).sum()
-    return gp, log_prob
+
+def sample_actions(adv: Adversary, key: jax.Array, cfg: EnvConfig):
+    """Draw one raw action (and its GenParams). z is reparameterized here but is treated as a fixed
+    constant downstream — differentiate log_prob_actions, never this."""
+    k_t, k_n, k_c = jax.random.split(key, 3)
+    ti = distrax.Categorical(logits=adv.topo_logits).sample(seed=k_t)
+    ni = distrax.Categorical(logits=adv.nroom_logits).sample(seed=k_n)
+    z = adv.cont_loc + jnp.exp(adv.cont_log_scale) * jax.random.normal(k_c, adv.cont_loc.shape)
+    actions = Actions(ti=ti, ni=ni, z=jax.lax.stop_gradient(z))
+    return actions, _genparams_from_actions(actions, cfg)
+
+
+def log_prob_actions(adv: Adversary, actions: Actions) -> jax.Array:
+    """Score-function log-density of a FIXED action under the current adversary — the REINFORCE term.
+    Differentiable w.r.t. the adversary params; `actions` are constants."""
+    lp = distrax.Categorical(logits=adv.topo_logits).log_prob(actions.ti)
+    lp += distrax.Categorical(logits=adv.nroom_logits).log_prob(actions.ni)
+    lp += distrax.Normal(adv.cont_loc, jnp.exp(adv.cont_log_scale)).log_prob(actions.z).sum()
+    return lp
+
+
+def sample(adv: Adversary, key: jax.Array, cfg: EnvConfig):
+    """Convenience: sample one GenParams + its log_prob (built on sample_actions/log_prob_actions)."""
+    actions, gp = sample_actions(adv, key, cfg)
+    return gp, log_prob_actions(adv, actions)
 
 
 def sample_batch(adv: Adversary, key: jax.Array, cfg: EnvConfig, n: int):
     """Propose `n` maps at once. Returns (GenParams batched on leading axis n, log_prob (n,))."""
     keys = jax.random.split(key, n)
     return jax.vmap(sample, in_axes=(None, 0, None))(adv, keys, cfg)
+
+
+def sample_actions_batch(adv: Adversary, key: jax.Array, cfg: EnvConfig, n: int):
+    """Batched sample_actions -> (Actions batched on n, GenParams batched on n)."""
+    keys = jax.random.split(key, n)
+    return jax.vmap(sample_actions, in_axes=(None, 0, None))(adv, keys, cfg)
 
 
 # ------------------------------------------------------------------------- UNIT 2: regret evaluation
@@ -148,3 +184,186 @@ def regret_eval(protag, antag, gen_params: GenParams, cfg: EnvConfig, norm_p, no
     ret_a, succ_a = _greedy_returns(antag, states, cfg, norm_a)
     regret = jnp.maximum(0.0, ret_a - ret_p)
     return {"regret": regret, "ret_p": ret_p, "ret_a": ret_a, "succ_p": succ_p, "succ_a": succ_a}
+
+
+# ----------------------------------------------------------- UNIT 3: PAIRED training loop
+def _reset_if_done_paired(state, done, key, gen_params: GenParams, cfg: EnvConfig):
+    """Reset a finished env to a fresh layout of ITS OWN GenParams (same difficulty), not a DR map."""
+    fresh = build_from_params(key, gen_params, cfg)
+    return jax.tree_util.tree_map(lambda cur, new: jnp.where(done, new, cur), state, fresh)
+
+
+def collect_rollout_paired(net, states, gen_params: GenParams, key, cfg: EnvConfig, horizon, norm):
+    """Like rollout.collect_rollout, but auto-resets finished envs to the ADVERSARY's per-env maps
+    (build_from_params) instead of the domain-randomization sampler — so the agent trains on the
+    adversary's curriculum. Returns (transitions[T,N], final_states, last_value[N], key)."""
+    n = states.step_count.shape[0]
+
+    def body(carry, _):
+        states, key = carry
+        key, k_prim, k_dir, k_reset = jax.random.split(key, 4)
+        obs_b = jax.vmap(obs_fn, in_axes=(0, None))(states, cfg)
+        prim_dist, dir_dist, values, masks = jax.vmap(_policy, in_axes=(None, 0, None, None))(
+            net, states, cfg, norm)
+        prims = prim_dist.sample(seed=k_prim)
+        dirs = dir_dist.sample(seed=k_dir)
+        logp = prim_dist.log_prob(prims) + dir_dist.log_prob(dirs)
+        next_states, rewards, dones = jax.vmap(step_primitive, in_axes=(0, 0, 0, None))(
+            states, prims, dirs, cfg)
+        next_states = jax.vmap(_reset_if_done_paired, in_axes=(0, 0, 0, 0, None))(
+            next_states, dones, jax.random.split(k_reset, n), gen_params, cfg)
+        return (next_states, key), Transition(obs_b, prims, dirs, logp, values, rewards, dones, masks)
+
+    (final_states, key), transitions = jax.lax.scan(body, (states, key), None, length=horizon)
+    final_obs = jax.vmap(obs_fn, in_axes=(0, None))(final_states, cfg)
+    _, _, last_value = jax.vmap(net)(jax.vmap(normalize, in_axes=(None, 0))(norm, final_obs))
+    return transitions, final_states, last_value, key
+
+
+def _flat(x):
+    return x.reshape((x.shape[0] * x.shape[1],) + x.shape[2:])   # (T,N,..) -> (T*N,..)
+
+
+def agent_update(net, opt_state, states, gen_params, key, cfg, horizon, ppo_cfg, update_fn, norm):
+    """One PPO update for a single agent on the adversary's maps. Returns
+    (net, opt_state, final_states, norm, diag)."""
+    key, k_roll, k_upd = jax.random.split(key, 3)
+    trans, final_states, last_value, _ = collect_rollout_paired(
+        net, states, gen_params, k_roll, cfg, horizon, norm)
+    norm = update_norm(norm, trans.obs.reshape(-1, trans.obs.shape[-1]))
+    adv, ret = compute_gae(trans, last_value, ppo_cfg.gamma, ppo_cfg.gae_lambda)
+    batch = Batch(obs=_flat(trans.obs), primitive=_flat(trans.primitive), direction=_flat(trans.direction),
+                  log_prob=_flat(trans.log_prob), value=_flat(trans.value), advantage=_flat(adv),
+                  ret=_flat(ret), prim_mask=_flat(trans.prim_mask))
+    net, opt_state, metrics = update_fn(net, opt_state, batch, k_upd, norm)
+    diag = {"mean_reward": trans.reward.mean(), "entropy": metrics.entropy}
+    return net, opt_state, final_states, norm, diag
+
+
+def adversary_update(adv: Adversary, opt_state, actions: Actions, regret, optimizer):
+    """REINFORCE step: maximize E[regret] over proposed maps. With a mean-regret baseline b,
+
+        loss = − mean_i  log pi_adv(action_i) · (regret_i − b)
+
+    Higher-than-average-regret maps get their log-prob pushed up. Returns (adv, opt_state, loss)."""
+    baseline = regret.mean()
+    signal = jax.lax.stop_gradient(regret - baseline)
+
+    def loss_fn(a):
+        logps = jax.vmap(log_prob_actions, in_axes=(None, 0))(a, actions)   # (N,)
+        return -(logps * signal).mean()
+
+    loss, grads = eqx.filter_value_and_grad(loss_fn)(adv)
+    updates, opt_state = optimizer.update(grads, opt_state, eqx.filter(adv, eqx.is_array))
+    adv = eqx.apply_updates(adv, updates)
+    return adv, opt_state, loss
+
+
+def train_paired(cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, warm_start_ckpt=None,
+                 n_envs=256, horizon=32, n_iters=400, warmup_iters=40, adv_lr=1e-2,
+                 eval_every=10, n_eval=256, hidden=128, tag="paired", seed=0, use_wandb=False):
+    """The PAIRED loop. Each iteration: the adversary proposes n_envs maps; protagonist AND antagonist
+    each take a PPO update training on those maps; then (after `warmup_iters`) regret is measured and
+    the adversary takes a REINFORCE step toward higher-regret maps. Protagonist + antagonist are
+    warm-started from `warm_start_ckpt` (the curriculum's competent net) so PAIRED begins with capable
+    agents and the protagonist keeps its confidence. Tracks protagonist greedy success on cfg maps.
+    """
+    import os
+    import time
+
+    from genesis.env import obs_size
+    from genesis.instrument import RunLogger, load_checkpoint, save_checkpoint
+    from genesis.train import RUNS_DIR, make_greedy_eval
+
+    obs_dim = obs_size(cfg)
+    key = jax.random.PRNGKey(seed)
+
+    # --- protagonist + antagonist: warm-start from the curriculum checkpoint if given ---
+    if warm_start_ckpt is not None:
+        protag, norm_p, _ = load_checkpoint(warm_start_ckpt)
+        antag, norm_a, _ = load_checkpoint(warm_start_ckpt)
+    else:
+        from genesis.network import ActorCritic
+        from genesis.primitives import N_DIRECTIONS, N_PRIMITIVES
+        key, kp, ka = jax.random.split(key, 3)
+        protag = ActorCritic(obs_dim, N_PRIMITIVES, N_DIRECTIONS, hidden=hidden, key=kp)
+        antag = ActorCritic(obs_dim, N_PRIMITIVES, N_DIRECTIONS, hidden=hidden, key=ka)
+        norm_p, norm_a = init_norm(obs_dim), init_norm(obs_dim)
+
+    optimizer = make_optimizer(ppo_cfg, None)            # constant LR; shared config, per-agent state
+    opt_p = optimizer.init(eqx.filter(protag, eqx.is_array))
+    opt_a = optimizer.init(eqx.filter(antag, eqx.is_array))
+    update_fn = make_update(optimizer, ppo_cfg)
+
+    adv = make_adversary(cfg, key)
+    adv_opt = optax.adam(adv_lr)
+    opt_adv = adv_opt.init(eqx.filter(adv, eqx.is_array))
+
+    @eqx.filter_jit
+    def agent_step(net, opt_state, states, gen_params, key, norm):
+        return agent_update(net, opt_state, states, gen_params, key, cfg, horizon, ppo_cfg,
+                            update_fn, norm)
+
+    regret_jit = eqx.filter_jit(regret_eval)
+    adv_step = eqx.filter_jit(lambda a, o, acts, reg: adversary_update(a, o, acts, reg, adv_opt))
+    evaluate = make_greedy_eval(cfg, n_eval=n_eval)
+
+    base = os.path.join(RUNS_DIR, tag)
+    os.makedirs(base, exist_ok=True)
+    logger = RunLogger(tag, {"tag": tag, "seed": seed, "warm_start": bool(warm_start_ckpt),
+                             "warmup_iters": warmup_iters, "adv_lr": adv_lr},
+                       use_wandb=use_wandb, runs_dir=RUNS_DIR)
+
+    # fresh states on the adversary's first proposals
+    key, k_gp, k_sp, k_sa = jax.random.split(key, 4)
+    actions, gen_params = sample_actions_batch(adv, k_gp, cfg, n_envs)
+    states_p = jax.vmap(build_from_params, in_axes=(0, 0, None))(
+        jax.random.split(k_sp, n_envs), gen_params, cfg)
+    states_a = jax.vmap(build_from_params, in_axes=(0, 0, None))(
+        jax.random.split(k_sa, n_envs), gen_params, cfg)
+
+    print(f"GENESIS PAIRED [{tag}] | {n_iters} iters | warmup {warmup_iters} | warm_start="
+          f"{bool(warm_start_ckpt)} | device {jax.devices()[0].platform}")
+    print(f"{'iter':>4} | {'protag succ%':>12} | {'regret':>7} | {'adv wall':>8} | {'p_ent':>6} | {'sec':>5}")
+    t0 = time.perf_counter()
+    hist = []
+    for it in range(1, n_iters + 1):
+        key, k_gp, k_p, k_a, k_reg = jax.random.split(key, 5)
+        actions, gen_params = sample_actions_batch(adv, k_gp, cfg, n_envs)   # this iter's maps
+
+        protag, opt_p, states_p, norm_p, dp = agent_step(protag, opt_p, states_p, gen_params, k_p, norm_p)
+        antag, opt_a, states_a, norm_a, da = agent_step(antag, opt_a, states_a, gen_params, k_a, norm_a)
+
+        reg = regret_jit(protag, antag, gen_params, cfg, norm_p, norm_a, k_reg)
+        mean_regret = float(reg["regret"].mean())
+        if it > warmup_iters:            # warmup: let the agents settle before the adversary learns
+            adv, opt_adv, _ = adv_step(adv, opt_adv, actions, reg["regret"])
+
+        if it % eval_every == 0 or it == 1:
+            key, k_eval = jax.random.split(key)
+            succ = float(evaluate(protag, k_eval, norm_p))
+            adv_wall = float(_squash(adv.cont_loc[0], cfg.wall_density_min, cfg.wall_density_max))
+            hist.append((it, succ, mean_regret))
+            logger.log(it, {"protag_success": succ, "mean_regret": mean_regret,
+                            "adv_wall_density": adv_wall, "protag_entropy": dp["entropy"],
+                            "antag_reward": da["mean_reward"]})
+            print(f"{it:>4} | {succ*100:>11.1f} | {mean_regret:>7.2f} | {adv_wall:>8.3f} | "
+                  f"{float(dp['entropy']):>6.3f} | {time.perf_counter()-t0:>5.1f}")
+
+    logger.close()
+    save_checkpoint(os.path.join(base, "protag_ckpt"), protag, norm_p, hidden=hidden, env_cfg=cfg,
+                    ppo_cfg=ppo_cfg, seed=seed, update=n_iters)
+    print(f"[paired] done | final protag success {hist[-1][1]*100:.1f}% | saved {base}/protag_ckpt")
+    return protag, norm_p, adv, hist
+
+
+def main():
+    ckpt = os.path.join(os.path.dirname(os.path.dirname(__file__)), "runs", "curriculum", "rung4_ckpt")
+    cfg = EnvConfig(height=32, width=32, max_steps=256, r_goal=50.0, time_penalty=0.01,
+                    lambda_budget=0.0, shaping_coef=0.1, wall_density_max=0.15, fog_enabled=True, b0=300.0)
+    warm = ckpt if os.path.isdir(ckpt) else None
+    train_paired(cfg, warm_start_ckpt=warm, tag="paired")
+
+
+if __name__ == "__main__":
+    main()

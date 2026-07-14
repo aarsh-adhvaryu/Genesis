@@ -158,15 +158,26 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   rung4 32×32+FOG **77% MASTERED (was capped 48)** — 4/5 rungs mastered; full fog world 48%→77%.
   (rung3<rung4 inversion = per-rung eval-set variance; a shared held-out eval set would clean the
   gate — TODO.) 78 tests green (+1 shaping).
-- **Resume here — Phase B.2 PAIRED (paper headline), protagonist now competent (~77% fog world):**
-  `paired.py` = Antagonist (~500K MLP, same 13-primitive action space) + Adversary emitting
-  `GenParams` (the topology knobs), regret `max(0, antag − protag)`, warmup-then-activate; ALSO
-  **Robust PLR** (regret-scored `GenParams` replay buffer, ~1 day, often ≥ PAIRED, preempts the #1
-  reviewer ask). Do NOT two-playerize PAIRED (locked). Then **composition-forcing eval maps**
-  (spiral traps / parallel dead-ends) for the **week-6 go/no-go**. Cleanups TODO: shared held-out
-  eval set for the curriculum gate; reintroduce `lambda_budget>0` as a post-navigation fine-tune.
-  NOTE: search primitives (P3/P4/P10/P11) plan over the **known** map, unknown=**passable**
-  (freespace assumption, user decision); reactive movers (P1/P2/P5) read the true grid.
+- [x] **Phase B.2 PAIRED built (3 units, 2026-07-14) — `genesis/paired.py`:** adversary form =
+  **direct learnable distribution** over the 6 `GenParams` knobs (user decision, stability-first):
+  Categorical(topo)·Categorical(n_rooms)·Normal(latent z→sigmoid-squash into cfg ranges) ⇒ every
+  proposal solvable-by-construction. **Unit 1** `Adversary`/`sample`/`sample_actions`+`log_prob_actions`
+  (split for CORRECT REINFORCE — z reparameterized so held fixed via `stop_gradient`, differentiate
+  log-prob only). **Unit 2** `regret_eval` = greedy returns of protag & antag on the SAME maps,
+  `regret=max(0, R_antag−R_protag)` per map. **Unit 3** `collect_rollout_paired` (resets finished
+  envs to the adversary's per-env `GenParams`, not DR), `agent_update` (PPO on adversary maps),
+  `adversary_update` (REINFORCE w/ mean-regret baseline), `train_paired` (warm-start protag+antag
+  from a curriculum ckpt, adversary warmup, log/eval/ckpt). Locked: 3 players, no two-playerize.
+  Smoke-runs end-to-end (3 iters, all three updates, regret computed, ckpt saved). 88 tests green
+  (+3 unit1 range/solvable/steer, +2 unit2, +3 unit3 rollout/REINFORCE-direction/smoke... see file).
+- **Resume here — RUN PAIRED for real** (`python -m genesis.paired`, warm-started from
+  `runs/curriculum/rung4_ckpt`, ~32×32 fog): watch protagonist success + mean_regret + adversary
+  knobs; confirm it doesn't collapse (confidence) and ideally beats the 77% curriculum. Tune
+  `warmup_iters`/`adv_lr`/`n_iters` if unstable. THEN **Robust PLR** (regret-scored `GenParams`
+  replay, ~1 day, often ≥ PAIRED, preempts #1 reviewer ask), **composition-forcing eval maps**
+  (spiral/parallel dead-ends), **week-6 go/no-go**. Cleanups TODO: shared held-out eval set for the
+  curriculum gate; reintroduce `lambda_budget>0` as a post-navigation fine-tune. NOTE: search
+  primitives plan over the **known** map, unknown=**passable**; reactive movers read the true grid.
 - **GPU: WORKING (2026-07-14)** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti). (Prior WSL NVML
   outage resolved via `wsl --shutdown`; if it recurs, that's the fix.)
 
