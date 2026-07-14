@@ -148,15 +148,25 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   rung3 32×32 →47% (capped), rung4 32×32+FOG →48% (capped). Curriculum ~48% on the full fog world
   vs 2% flat = ~24× better; fog barely hurts once warm-started.** 77 tests green (+3 curriculum).
   `runs/curriculum/curriculum_curve.png`.
-- **Resume here — Phase B, push past the ~50% plateau on hard rungs (maze/32×32), THEN PAIRED:**
-  options to lift the ceiling = more updates/rung or patience, LR/entropy tune, potential-based
-  **distance shaping** (dense "getting-warmer" reward; compass gives Manhattan dist even under fog),
-  bigger net, or per-rung success-weighted map replay. Then **(2) PAIRED** (`paired.py`: Antagonist
-  + Adversary over `GenParams`, regret) + **Robust PLR** (regret-scored replay); **(3)
-  composition-forcing eval maps** (spiral traps / parallel dead-ends) for the **week-6 go/no-go**.
+- [x] **Phase B.1 distance shaping beats the plateau (2026-07-14):** added potential-based
+  **distance shaping** (`cfg.shaping_coef`, default 0): reward `= shaping_coef*(dist_before −
+  dist_after)` in Manhattan dist to the goal (compass ⇒ available under fog), applied in
+  `step_primitive`. Symmetric (+ toward / − away / 0 idle) so oscillation nets zero and it
+  telescopes to `coef*dist_start` over a success ⇒ stays ≪ r_goal, never beats reaching the goal.
+  Ladder uses `shaping_coef=0.1`. **RESULT vs unshaped:** rung0 93% (was 91), rung1 76% (was 80),
+  rung2 24×24 maze **75% MASTERED (was capped 54)**, rung3 32×32 55% (was 47, still capped),
+  rung4 32×32+FOG **77% MASTERED (was capped 48)** — 4/5 rungs mastered; full fog world 48%→77%.
+  (rung3<rung4 inversion = per-rung eval-set variance; a shared held-out eval set would clean the
+  gate — TODO.) 78 tests green (+1 shaping).
+- **Resume here — Phase B.2 PAIRED (paper headline), protagonist now competent (~77% fog world):**
+  `paired.py` = Antagonist (~500K MLP, same 13-primitive action space) + Adversary emitting
+  `GenParams` (the topology knobs), regret `max(0, antag − protag)`, warmup-then-activate; ALSO
+  **Robust PLR** (regret-scored `GenParams` replay buffer, ~1 day, often ≥ PAIRED, preempts the #1
+  reviewer ask). Do NOT two-playerize PAIRED (locked). Then **composition-forcing eval maps**
+  (spiral traps / parallel dead-ends) for the **week-6 go/no-go**. Cleanups TODO: shared held-out
+  eval set for the curriculum gate; reintroduce `lambda_budget>0` as a post-navigation fine-tune.
   NOTE: search primitives (P3/P4/P10/P11) plan over the **known** map, unknown=**passable**
-  (freespace assumption, user decision); reactive movers (P1/P2/P5) read the true grid. Budget-
-  preservation reward (`lambda_budget>0`) to be reintroduced as a fine-tune phase after navigation.
+  (freespace assumption, user decision); reactive movers (P1/P2/P5) read the true grid.
 - **GPU: WORKING (2026-07-14)** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti). (Prior WSL NVML
   outage resolved via `wsl --shutdown`; if it recurs, that's the fix.)
 

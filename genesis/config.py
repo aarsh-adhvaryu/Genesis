@@ -28,6 +28,12 @@ class EnvConfig:
     # --- Reward (Stage 1 uses r_goal + time_penalty only) ---
     r_goal: float = 50.0          # one-time reward on reaching the goal
     time_penalty: float = 0.01    # small per-step cost; pushes toward shorter routes
+    # potential-based distance shaping (dense "getting-warmer" reward): + per step CLOSER to the
+    # goal, - per step farther, 0 for staying. shaping = shaping_coef * (dist_before - dist_after)
+    # in Manhattan distance to the goal (compass -> available even under fog). 0 = off (default).
+    # Symmetric so oscillation nets zero; telescopes to shaping_coef*dist_start over a success, so
+    # it stays << r_goal and never beats actually reaching the goal.
+    shaping_coef: float = 0.0
 
     # --- Grid generation: domain-randomization ranges (adversary-driven in Stage 6) ---
     # Stage 1 starts near-empty rooms; BFS flood-fill guarantees solvability regardless of density.
@@ -81,6 +87,7 @@ class EnvConfig:
         # The local obs patch is centered on the agent, so its side must be odd.
         assert self.obs_patch % 2 == 1, "obs_patch must be odd (centered on the agent)"
         assert self.max_steps > 0, "max_steps must be positive"
+        assert self.shaping_coef >= 0.0, "shaping_coef must be non-negative"
         # Generation ranges must be a valid sub-interval of [0, 1).
         assert 0.0 <= self.wall_density_min <= self.wall_density_max < 1.0, "bad wall-density range"
 

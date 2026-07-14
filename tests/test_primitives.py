@@ -7,6 +7,7 @@ off primitives (P2-P4, P6-P12) get tests as they are built.
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from genesis import primitives as P
 from genesis.config import EnvConfig
@@ -157,6 +158,18 @@ def test_p5_targets_subgoal_after_p12():
     s = P.apply_primitive(s, jnp.int32(P.P12_SUBGOAL), jnp.int32(3), cfg)   # subgoal to the right
     ns = P.apply_primitive(s, jnp.int32(P.P5_GRADIENT), jnp.int32(0), cfg)
     assert tuple(np.asarray(ns.agent_pos)) == (5, 6)                 # greedy now heads to the subgoal
+
+
+def test_distance_shaping_rewards_progress_toward_goal():
+    """shaping_coef>0: a step toward the goal beats a step away by 2*coef*(1 step), 0 for staying."""
+    shaped = EnvConfig(height=11, width=11, shaping_coef=0.5)
+    s = _state((5, 5), (5, 9))                                       # goal to the east
+    _, r_toward, _ = P.step_primitive(s, jnp.int32(P.P1_MOTOR), jnp.int32(3), shaped)  # east: closer
+    _, r_away, _ = P.step_primitive(s, jnp.int32(P.P1_MOTOR), jnp.int32(2), shaped)    # west: farther
+    _, r_stay, _ = P.step_primitive(s, jnp.int32(P.P0_IDLE), jnp.int32(0), shaped)     # no move
+    assert float(r_toward - r_away) == pytest.approx(2 * 0.5)        # +coef vs -coef
+    # idle: distance unchanged -> shaping contributes 0 (reward is just -time_penalty here)
+    assert float(r_stay) == pytest.approx(-shaped.time_penalty)
 
 
 def test_reaching_subgoal_pops_it():

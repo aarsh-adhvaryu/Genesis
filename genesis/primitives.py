@@ -342,5 +342,9 @@ def step_primitive(state: SearchState, pid: jax.Array, direction: jax.Array, cfg
     exhausted = moved.energy <= 0.0
     done = reached | timeout | exhausted
     budget_term = cfg.lambda_budget * (jnp.maximum(moved.energy, 0.0) / cfg.b0)
-    reward = cfg.r_goal * reached.astype(jnp.float32) - cfg.time_penalty + budget_term
+    # potential-based distance shaping: shaping_coef * (dist_before - dist_after) to the goal
+    d_before = jnp.abs(state.agent_pos - state.goal_pos).sum().astype(jnp.float32)
+    d_after = jnp.abs(moved.agent_pos - moved.goal_pos).sum().astype(jnp.float32)
+    shaping = cfg.shaping_coef * (d_before - d_after)
+    reward = cfg.r_goal * reached.astype(jnp.float32) - cfg.time_penalty + budget_term + shaping
     return moved.replace(step_count=step_count, done=done), reward, done

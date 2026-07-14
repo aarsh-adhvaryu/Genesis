@@ -51,7 +51,8 @@ from genesis.train import RUNS_DIR, make_greedy_eval, make_train_step
 
 # --- the 5 rungs: a common base, then per-rung overrides. Grid H/W GROWS; obs shape stays fixed
 # (grid-independent), so the network carries across rungs. lambda_budget=0 (see module docstring). ---
-_BASE = dict(max_steps=256, r_goal=50.0, time_penalty=0.01, lambda_budget=0.0, wall_density_min=0.0)
+_BASE = dict(max_steps=256, r_goal=50.0, time_penalty=0.01, lambda_budget=0.0, wall_density_min=0.0,
+             shaping_coef=0.1)   # dense "getting-warmer" reward -> gradient on every step (mazes)
 
 
 def default_ladder() -> list[EnvConfig]:
