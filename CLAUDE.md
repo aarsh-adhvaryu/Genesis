@@ -133,13 +133,30 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   success as mean±95% CI -> `aggregate.json` + `aggregate_curve.png`). `train_run` gained a
   duck-typed `logger=` param only (train.py stays decoupled from instrument.py). 74 tests green
   (+6: ckpt round-trip, logger, primitive-log, CI math, 2-seed multi_seed smoke).
-- **Resume here — Phase B: (1) DR baseline** at 32×32 across all topologies + fog (also the
-  "no-adversary" ablation), multi-seed via `multi_seed_run`; **(2) PAIRED** (`paired.py`: Antagonist
-  + Adversary over `GenParams`, regret objective) + **Robust PLR** (regret-scored level replay);
-  **(3) composition-forcing eval maps** (spiral traps / parallel dead-ends) for the **week-6 go/no-go**
-  gate. NOTE for Phase B / A.3-followup: search primitives (P3/P4/P10/P11) plan over the **known**
-  map with unknown=**passable** (freespace assumption, user decision — "like Google Maps finding the
-  best route", discover walls on arrival); reactive movers (P1/P2/P5) read the true grid.
+- [x] **Phase B.0 flat 32×32 DR baseline FAILS + curriculum fix (2026-07-14):** flat DR at 32×32
+  (all topos, fog) does NOT learn (~2% greedy, entropy stuck ~3.7, KL~0 = no gradient): goal too
+  rarely reached to bootstrap. **Diagnosed reward trap:** `lambda_budget` (energy-preservation
+  bonus) makes idling ~free, so when goal-reaching is unreliable the policy collapses to "do
+  nothing" (success rises then collapses while entropy drops — seen on 32×32 open-room too). **Fix
+  = `genesis/curriculum.py`** (threshold-gated difficulty curriculum, user-directed "start small,
+  grow"): GROW THE MAP 11→16→24→32 (obs_size is grid-independent, so ONE net carries across rungs;
+  only env step retraces), walls/topos/fog ramped, **`lambda_budget=0`** across the ladder (budget-
+  preservation deferred to a later fine-tune phase — reach goals first, then do it cheaply).
+  Graduate a rung at 75% greedy success (fixed eval maps/rung) or force-advance at 400-update cap;
+  carries net+opt_state+norm across rungs; per-rung checkpoint + combined annotated curve. **RESULT:
+  rung0 11×11 →91% (mastered), rung1 16×16+rooms →80% (mastered), rung2 24×24+maze →54% (capped),
+  rung3 32×32 →47% (capped), rung4 32×32+FOG →48% (capped). Curriculum ~48% on the full fog world
+  vs 2% flat = ~24× better; fog barely hurts once warm-started.** 77 tests green (+3 curriculum).
+  `runs/curriculum/curriculum_curve.png`.
+- **Resume here — Phase B, push past the ~50% plateau on hard rungs (maze/32×32), THEN PAIRED:**
+  options to lift the ceiling = more updates/rung or patience, LR/entropy tune, potential-based
+  **distance shaping** (dense "getting-warmer" reward; compass gives Manhattan dist even under fog),
+  bigger net, or per-rung success-weighted map replay. Then **(2) PAIRED** (`paired.py`: Antagonist
+  + Adversary over `GenParams`, regret) + **Robust PLR** (regret-scored replay); **(3)
+  composition-forcing eval maps** (spiral traps / parallel dead-ends) for the **week-6 go/no-go**.
+  NOTE: search primitives (P3/P4/P10/P11) plan over the **known** map, unknown=**passable**
+  (freespace assumption, user decision); reactive movers (P1/P2/P5) read the true grid. Budget-
+  preservation reward (`lambda_budget>0`) to be reintroduced as a fine-tune phase after navigation.
 - **GPU: WORKING (2026-07-14)** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti). (Prior WSL NVML
   outage resolved via `wsl --shutdown`; if it recurs, that's the fix.)
 
