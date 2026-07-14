@@ -6,9 +6,17 @@ import numpy as np
 
 from genesis import paired as PA
 from genesis.config import EnvConfig
+from genesis.env import obs_size
 from genesis.generate import build_from_params
+from genesis.network import ActorCritic
+from genesis.normalizer import init_norm
+from genesis.primitives import N_DIRECTIONS, N_PRIMITIVES
 
 cfg = EnvConfig(height=16, width=16)          # all topologies, full knob ranges
+
+
+def _net(seed=0):
+    return ActorCritic(obs_size(cfg), N_PRIMITIVES, N_DIRECTIONS, hidden=16, key=jax.random.PRNGKey(seed))
 
 
 def test_adversary_samples_valid_genparams_in_cfg_ranges():
@@ -69,3 +77,27 @@ def test_logprob_is_differentiable_wrt_params():
     grads = eqx.filter_grad(loss)(adv)
     assert np.all(np.isfinite(np.asarray(grads.cont_loc)))
     assert np.all(np.isfinite(np.asarray(grads.topo_logits)))
+
+
+# --------------------------------------------------------------------------- UNIT 2: regret eval
+def test_regret_is_zero_for_identical_agents():
+    """Same net + same normalizer, greedy on the same maps -> identical returns -> regret exactly 0."""
+    net, norm = _net(1), init_norm(obs_size(cfg))
+    adv = PA.make_adversary(cfg, jax.random.PRNGKey(0))
+    gps, _ = PA.sample_batch(adv, jax.random.PRNGKey(2), cfg, n=8)
+    out = PA.regret_eval(net, net, gps, cfg, norm, norm, jax.random.PRNGKey(3))
+    assert out["regret"].shape == (8,)
+    assert np.allclose(np.asarray(out["regret"]), 0.0)
+    assert np.allclose(np.asarray(out["ret_p"]), np.asarray(out["ret_a"]))
+
+
+def test_regret_is_nonnegative_and_shapes():
+    net_p, net_a = _net(1), _net(2)               # different agents -> generally nonzero regret
+    norm = init_norm(obs_size(cfg))
+    adv = PA.make_adversary(cfg, jax.random.PRNGKey(0))
+    gps, _ = PA.sample_batch(adv, jax.random.PRNGKey(5), cfg, n=8)
+    out = PA.regret_eval(net_p, net_a, gps, cfg, norm, norm, jax.random.PRNGKey(6))
+    for k in ("regret", "ret_p", "ret_a", "succ_p", "succ_a"):
+        assert out[k].shape == (8,)
+    assert np.all(np.asarray(out["regret"]) >= 0.0)               # max(0, .)
+    assert set(np.unique(np.asarray(out["succ_p"]))).issubset({0.0, 1.0})

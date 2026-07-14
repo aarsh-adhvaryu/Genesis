@@ -29,7 +29,9 @@ import jax
 import jax.numpy as jnp
 
 from genesis.config import EnvConfig
-from genesis.generate import GenParams
+from genesis.generate import GenParams, build_from_params
+from genesis.primitives import step_primitive
+from genesis.train import _greedy_action
 
 # the 4 continuous knobs, in order, with the cfg (min,max) attr names that bound each one
 _CONT_KNOBS = ("wall_density", "door_prob", "maze_bias", "braid_p")
@@ -105,3 +107,44 @@ def sample_batch(adv: Adversary, key: jax.Array, cfg: EnvConfig, n: int):
     """Propose `n` maps at once. Returns (GenParams batched on leading axis n, log_prob (n,))."""
     keys = jax.random.split(key, n)
     return jax.vmap(sample, in_axes=(None, 0, None))(adv, keys, cfg)
+
+
+# ------------------------------------------------------------------------- UNIT 2: regret evaluation
+def _greedy_returns(net, states, cfg: EnvConfig, norm):
+    """Play ONE greedy episode per env FROM the given states (no reset). Returns per-env
+    (total_reward (B,), success (B,)). Reward accrues only until each env is first done."""
+    B = states.step_count.shape[0]
+    solved0 = jax.vmap(lambda s: jnp.all(s.agent_pos == s.goal_pos))(states)   # degenerate starts
+
+    def body(carry, _):
+        states, done_mask, ret, succ = carry
+        prims, dirs = jax.vmap(_greedy_action, in_axes=(None, 0, None, None))(net, states, cfg, norm)
+        states, reward, done = jax.vmap(step_primitive, in_axes=(0, 0, 0, None))(
+            states, prims, dirs, cfg)
+        active = ~done_mask
+        ret = ret + jnp.where(active, reward, 0.0)                 # stop accumulating once done
+        newly = done & active
+        succ = succ | (newly & (reward > 0.0))                    # count each episode once
+        return (states, done_mask | done, ret, succ), None
+
+    init = (states, solved0, jnp.zeros(B), solved0)
+    (_, _, ret, succ), _ = jax.lax.scan(body, init, None, length=cfg.max_steps)
+    return ret, succ.astype(jnp.float32)
+
+
+def regret_eval(protag, antag, gen_params: GenParams, cfg: EnvConfig, norm_p, norm_a, key: jax.Array):
+    """Per-map regret on the adversary's proposals. Builds each map ONCE (same key for both agents
+    -> identical maps -> a fair comparison), plays both greedily, and returns
+
+        regret_i = max(0, R_antagonist_i − R_protagonist_i)     (the adversary's per-map reward)
+
+    plus each agent's returns/successes for logging. Regret peaks where the antagonist solves the map
+    but the protagonist does not — solvable yet just past the protagonist's reach.
+    """
+    B = gen_params.topology.shape[0]
+    keys = jax.random.split(key, B)
+    states = jax.vmap(build_from_params, in_axes=(0, 0, None))(keys, gen_params, cfg)
+    ret_p, succ_p = _greedy_returns(protag, states, cfg, norm_p)
+    ret_a, succ_a = _greedy_returns(antag, states, cfg, norm_a)
+    regret = jnp.maximum(0.0, ret_a - ret_p)
+    return {"regret": regret, "ret_p": ret_p, "ret_a": ret_a, "succ_p": succ_p, "succ_a": succ_a}
