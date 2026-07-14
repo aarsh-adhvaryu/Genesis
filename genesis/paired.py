@@ -348,7 +348,11 @@ def train_paired(cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, warm_start
                             "adv_wall_density": adv_wall, "protag_entropy": dp["entropy"],
                             "antag_reward": da["mean_reward"]})
             print(f"{it:>4} | {succ*100:>11.1f} | {mean_regret:>7.2f} | {adv_wall:>8.3f} | "
-                  f"{float(dp['entropy']):>6.3f} | {time.perf_counter()-t0:>5.1f}")
+                  f"{float(dp['entropy']):>6.3f} | {time.perf_counter()-t0:>5.1f}", flush=True)
+            # crash-resilient: overwrite the latest protagonist checkpoint every eval, so an
+            # unclean shutdown mid-run loses at most `eval_every` iterations (not the whole run).
+            save_checkpoint(os.path.join(base, "protag_ckpt"), protag, norm_p, hidden=hidden,
+                            env_cfg=cfg, ppo_cfg=ppo_cfg, seed=seed, update=it)
 
     logger.close()
     save_checkpoint(os.path.join(base, "protag_ckpt"), protag, norm_p, hidden=hidden, env_cfg=cfg,
@@ -358,11 +362,23 @@ def train_paired(cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, warm_start
 
 
 def main():
+    """Run PAIRED warm-started from the curriculum agent. Tunables via env vars so you can dial the
+    GPU load down without editing code (the full 32x32 two-agent run is heavy — a laptop that reboots
+    under sustained load should lower GENESIS_ENVS / GENESIS_ITERS):
+
+        GENESIS_ENVS   parallel envs per agent   (default 128; was 256 — lighter on power/thermals)
+        GENESIS_ITERS  PAIRED iterations         (default 300)
+        GENESIS_EVERY  eval + checkpoint stride  (default 10 -> a crash loses <=10 iters)
+    """
     ckpt = os.path.join(os.path.dirname(os.path.dirname(__file__)), "runs", "curriculum", "rung4_ckpt")
     cfg = EnvConfig(height=32, width=32, max_steps=256, r_goal=50.0, time_penalty=0.01,
                     lambda_budget=0.0, shaping_coef=0.1, wall_density_max=0.15, fog_enabled=True, b0=300.0)
     warm = ckpt if os.path.isdir(ckpt) else None
-    train_paired(cfg, warm_start_ckpt=warm, tag="paired")
+    n_envs = int(os.environ.get("GENESIS_ENVS", 128))
+    n_iters = int(os.environ.get("GENESIS_ITERS", 300))
+    every = int(os.environ.get("GENESIS_EVERY", 10))
+    train_paired(cfg, warm_start_ckpt=warm, tag="paired", n_envs=n_envs, n_iters=n_iters,
+                 eval_every=every, n_eval=128)
 
 
 if __name__ == "__main__":
