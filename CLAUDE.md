@@ -180,6 +180,15 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   primitives plan over the **known** map, unknown=**passable**; reactive movers read the true grid.
 - **GPU: WORKING (2026-07-14)** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti). (Prior WSL NVML
   outage resolved via `wsl --shutdown`; if it recurs, that's the fix.)
+- **BANKED IDEA (user, 2026-07-15) — "Google-Maps routing" domain:** RL orchestrating the routing
+  toolbox on road-network-style worlds. Decision = **Option A, stay the course**: use the routing
+  analogy in the paper's FRAMING ("resource-rational search — compose operations vs run one
+  algorithm"), state road networks as future work / follow-up paper. Optional later spice =
+  **Option B weighted-terrain topology family** (cheap highway corridors vs costly cells, optional
+  time-varying traffic; shortest-path ≠ shortest-distance) — ~days, fits GenParams, consider after
+  PAIRED/PLR results land. Do NOT pivot to real road graphs this paper (classical routing (CH) is
+  unbeatable static + full-info; our edge is dynamic/partial-info/budgeted — which is what the
+  maze lab already tests).
 
 ## Stage 1 build order (one unit at a time; math first, then code; confirm each before next)
 1. **Scaffold** `~/Genesis`: `pyproject.toml` (py3.12, ruff/pytest), `.gitignore` (.venv, __pycache__,
