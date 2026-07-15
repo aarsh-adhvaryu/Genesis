@@ -1,0 +1,211 @@
+"""train_v2.py — PPO training for the GENESIS v2 algorithm-portfolio env. Run: python -m genesis.train_v2
+
+Reuses the v1 network / PPO update / normalizer / GAE unchanged; only the environment is swapped for
+portfolio_env (Plan-A*/Dijkstra/Greedy, Follow, Sense). The action is a single primitive (the
+direction head is kept at width 1 so the shared ActorCritic + PPO code works untouched — it
+contributes nothing to the loss). Tracks greedy success and saves a learning curve to runs/.
+
+Env size via env vars so the GPU load can be dialed without editing code:
+    GENESIS_SIZE   grid side           (default 32; scale to 128 when the hardware is stable)
+    GENESIS_ENVS   parallel envs       (default 64)
+    GENESIS_UPD    PPO updates         (default 300)
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import distrax
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+from jax import lax
+
+from genesis.config import EnvConfig
+from genesis.network import ActorCritic
+from genesis.normalizer import init_norm, normalize, update_norm
+from genesis.ppo import Batch, PPOConfig, make_optimizer, make_update
+from genesis.portfolio_env import (N_PRIM_V2, action_mask_v2, obs_size_v2, obs_v2, reset_v2, step_v2)
+from genesis.rollout import Transition, compute_gae
+
+_NEG_INF = -1e9
+RUNS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "runs")
+
+
+def _policy(net, state, cfg, norm):
+    o = normalize(norm, obs_v2(state, cfg))
+    prim_logits, _, value = net(o)
+    prim_logits = jnp.where(action_mask_v2(state, cfg), prim_logits, _NEG_INF)
+    return distrax.Categorical(logits=prim_logits), value
+
+
+def _greedy_action(net, state, cfg, norm):
+    prim_logits, _, _ = net(normalize(norm, obs_v2(state, cfg)))
+    prim_logits = jnp.where(action_mask_v2(state, cfg), prim_logits, _NEG_INF)
+    return jnp.argmax(prim_logits)
+
+
+def _reset_if_done(state, done, key, cfg):
+    fresh = reset_v2(key, cfg)
+    return jax.tree_util.tree_map(lambda cur, new: jnp.where(done, new, cur), state, fresh)
+
+
+def collect_rollout_v2(net, states, key, cfg, horizon, norm):
+    n = states.step_count.shape[0]
+
+    def body(carry, _):
+        states, key = carry
+        key, k_prim, k_reset = jax.random.split(key, 3)
+        obs_b = jax.vmap(obs_v2, in_axes=(0, None))(states, cfg)
+        dist, values = jax.vmap(_policy, in_axes=(None, 0, None, None))(net, states, cfg, norm)
+        prim = dist.sample(seed=k_prim)
+        logp = dist.log_prob(prim)
+        masks = jax.vmap(action_mask_v2, in_axes=(0, None))(states, cfg)
+        nxt, rew, done = jax.vmap(step_v2, in_axes=(0, 0, None))(states, prim, cfg)
+        nxt = jax.vmap(_reset_if_done, in_axes=(0, 0, 0, None))(
+            nxt, done, jax.random.split(k_reset, n), cfg)
+        tr = Transition(obs_b, prim, jnp.zeros_like(prim), logp, values, rew, done, masks)
+        return (nxt, key), tr
+
+    (final, key), trans = lax.scan(body, (states, key), None, length=horizon)
+    fobs = jax.vmap(obs_v2, in_axes=(0, None))(final, cfg)
+    _, _, last_value = jax.vmap(net)(jax.vmap(normalize, in_axes=(None, 0))(norm, fobs))
+    return trans, final, last_value, key
+
+
+def make_train_step(cfg, ppo_cfg, horizon, optimizer):
+    update = make_update(optimizer, ppo_cfg)
+
+    @eqx.filter_jit
+    def train_step(net, opt_state, states, key, norm):
+        key, k_roll, k_upd = jax.random.split(key, 3)
+        trans, final, last_value, _ = collect_rollout_v2(net, states, k_roll, cfg, horizon, norm)
+        norm = update_norm(norm, trans.obs.reshape(-1, trans.obs.shape[-1]))
+        adv, ret = compute_gae(trans, last_value, ppo_cfg.gamma, ppo_cfg.gae_lambda)
+        flat = lambda x: x.reshape((x.shape[0] * x.shape[1],) + x.shape[2:])
+        batch = Batch(obs=flat(trans.obs), primitive=flat(trans.primitive),
+                      direction=flat(trans.direction), log_prob=flat(trans.log_prob),
+                      value=flat(trans.value), advantage=flat(adv), ret=flat(ret),
+                      prim_mask=flat(trans.prim_mask))
+        net, opt_state, metrics = update(net, opt_state, batch, k_upd, norm)
+        diag = {"mean_reward": trans.reward.mean(), "entropy": metrics.entropy,
+                "approx_kl": metrics.approx_kl}
+        return net, opt_state, final, key, norm, diag
+
+    return train_step
+
+
+def make_greedy_eval(cfg, n_eval):
+    @eqx.filter_jit
+    def evaluate(net, key, norm):
+        states = jax.vmap(reset_v2, in_axes=(0, None))(jax.random.split(key, n_eval), cfg)
+        solved0 = jax.vmap(lambda s: jnp.all(s.agent_pos == s.goal_pos))(states)
+
+        def body(carry, _):
+            states, done_mask, succ = carry
+            prims = jax.vmap(_greedy_action, in_axes=(None, 0, None, None))(net, states, cfg, norm)
+            states, reward, done = jax.vmap(step_v2, in_axes=(0, 0, None))(states, prims, cfg)
+            newly = done & (~done_mask)
+            succ = succ | (newly & (reward > 0.0))
+            return (states, done_mask | done, succ), None
+
+        (_, _, succ), _ = lax.scan(body, (states, solved0, solved0), None, length=cfg.max_steps)
+        return succ.mean()
+
+    return evaluate
+
+
+def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, eval_every=10,
+             n_eval=256, hidden=128, tag="v2", seed=0):
+    os.makedirs(RUNS_DIR, exist_ok=True)
+    key = jax.random.PRNGKey(seed)
+    key, k_net, k_reset = jax.random.split(key, 3)
+    net = ActorCritic(obs_size_v2(cfg), N_PRIM_V2, 1, hidden=hidden, key=k_net)   # dir width 1 (unused)
+    norm = init_norm(obs_size_v2(cfg))
+    optimizer = make_optimizer(ppo_cfg, n_updates * ppo_cfg.n_epochs * ppo_cfg.n_minibatches)
+    opt_state = optimizer.init(eqx.filter(net, eqx.is_array))
+    states = jax.vmap(reset_v2, in_axes=(0, None))(jax.random.split(k_reset, n_envs), cfg)
+
+    train_step = make_train_step(cfg, ppo_cfg, horizon, optimizer)
+    evaluate = make_greedy_eval(cfg, n_eval)
+
+    print(f"GENESIS v2 [{tag}] | env {cfg.height}x{cfg.width} | {n_envs} envs x T{horizon} | "
+          f"{n_updates} updates | device {jax.devices()[0].platform}")
+    print(f"{'upd':>4} | {'greedy succ%':>12} | {'mean_r':>8} | {'entropy':>7} | {'sec':>5}")
+    hist_upd, hist_succ = [], []
+    t0 = time.perf_counter()
+    for i in range(1, n_updates + 1):
+        net, opt_state, states, key, norm, diag = train_step(net, opt_state, states, key, norm)
+        if i % eval_every == 0 or i == 1:
+            key, k_eval = jax.random.split(key)
+            succ = float(evaluate(net, k_eval, norm))
+            hist_upd.append(i); hist_succ.append(succ)
+            print(f"{i:>4} | {succ*100:>11.1f} | {float(diag['mean_reward']):>8.3f} | "
+                  f"{float(diag['entropy']):>7.3f} | {time.perf_counter()-t0:>5.1f}", flush=True)
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(hist_upd, [s * 100 for s in hist_succ], "-o", color="#1f77b4", ms=3)
+    ax.set_xlabel("update"); ax.set_ylabel("greedy success %"); ax.set_ylim(0, 100)
+    ax.set_title(f"GENESIS v2 [{tag}]"); ax.grid(alpha=0.3)
+    fig.tight_layout(); fig.savefig(os.path.join(RUNS_DIR, f"{tag}_curve.png"), dpi=110); plt.close(fig)
+    save_v2_checkpoint(os.path.join(RUNS_DIR, tag, "ckpt"), net, norm, cfg, hidden, seed, n_updates)
+    print(f"greedy success%: start {hist_succ[0]*100:.1f} -> final {hist_succ[-1]*100:.1f}")
+    print(f"saved runs/{tag}_curve.png  |  runs/{tag}/ckpt")
+    return net, norm, hist_upd, hist_succ
+
+
+def save_v2_checkpoint(ckpt_dir, net, norm, cfg, hidden, seed, update):
+    """Serialise a v2 agent (net leaves + normalizer + meta) so it can be reloaded/visualised later."""
+    import dataclasses
+    import json
+
+    import numpy as np
+    os.makedirs(ckpt_dir, exist_ok=True)
+    eqx.tree_serialise_leaves(os.path.join(ckpt_dir, "net.eqx"), net)
+    np.savez(os.path.join(ckpt_dir, "norm.npz"), mean=np.asarray(norm.mean),
+             var=np.asarray(norm.var), count=np.asarray(norm.count))
+    meta = {"obs_dim": int(obs_size_v2(cfg)), "hidden": int(hidden), "n_primitives": N_PRIM_V2,
+            "n_directions": 1, "seed": int(seed), "update": int(update), "v2": True,
+            "env_cfg": dataclasses.asdict(cfg)}
+    with open(os.path.join(ckpt_dir, "meta.json"), "w") as f:
+        json.dump(meta, f, indent=2, default=list)
+    return ckpt_dir
+
+
+def load_v2_checkpoint(ckpt_dir):
+    """Inverse of save_v2_checkpoint. Returns (net, norm, meta, cfg)."""
+    import json
+
+    import numpy as np
+    from genesis.normalizer import RunningNorm
+    with open(os.path.join(ckpt_dir, "meta.json")) as f:
+        meta = json.load(f)
+    ecfg = dict(meta["env_cfg"]); ecfg["topologies"] = tuple(ecfg["topologies"])
+    cfg = EnvConfig(**ecfg)
+    skeleton = ActorCritic(meta["obs_dim"], meta["n_primitives"], meta["n_directions"],
+                           hidden=meta["hidden"], key=jax.random.PRNGKey(0))
+    net = eqx.tree_deserialise_leaves(os.path.join(ckpt_dir, "net.eqx"), skeleton)
+    z = np.load(os.path.join(ckpt_dir, "norm.npz"))
+    norm = RunningNorm(jnp.asarray(z["mean"]), jnp.asarray(z["var"]), jnp.asarray(z["count"]))
+    return net, norm, meta, cfg
+
+
+def main():
+    size = int(os.environ.get("GENESIS_SIZE", 32))
+    n_envs = int(os.environ.get("GENESIS_ENVS", 64))
+    n_upd = int(os.environ.get("GENESIS_UPD", 300))
+    # budget must BIND: b0 tuned so full Dijkstra isn't always affordable at this scale.
+    # r_goal scales with size to keep the reward-scaling invariant (R_goal/(max_steps*tp) in [10,50]):
+    # here max_steps*tp = 4*size*0.01 = 0.04*size, so r_goal=size gives ratio 25.
+    cfg = EnvConfig(height=size, width=size, max_steps=4 * size, r_goal=float(size), time_penalty=0.01,
+                    shaping_coef=0.05, wall_density_max=0.15, fog_enabled=True, b0=float(6 * size),
+                    floodfill_iters=4 * (size + size))
+    train_v2(cfg, n_envs=n_envs, n_updates=n_upd, tag=f"v2_{size}")
+
+
+if __name__ == "__main__":
+    main()
