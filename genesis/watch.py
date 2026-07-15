@@ -85,7 +85,10 @@ class _Live:
         self.metrics = os.path.join(os.path.dirname(ckpt.rstrip("/")), "metrics.jsonl")
         self._mtime = None
         self._net = self._norm = self._cfg = self._meta = None
-        self._lock = threading.Lock()
+        self._render_lock = threading.Lock()   # serializes jax/matplotlib rendering
+        self._cache_lock = threading.Lock()    # tiny: protects the cache pointer only
+        self._cache = None            # last rendered (gif, ms) — served instantly, never blocks
+        self._prefetching = False     # a background render is in flight
 
     def _maybe_reload(self):
         p = os.path.join(self.ckpt, "net.eqx")
@@ -98,29 +101,61 @@ class _Live:
             self._mtime = mt
         return True
 
+    def _render_episode(self):
+        """Roll + render one representative episode. Caller must hold self._render_lock."""
+        # A random maze can spawn the agent right next to the goal -> a trivial 3-step solve that
+        # looks like "nothing happened". Search a few mazes and show a REPRESENTATIVE one: prefer
+        # a SOLVED episode where the agent actually travelled a distance; else the longest attempt.
+        base = int(time.time() * 1000) & 0x7fffffff
+        best = None
+        for t in range(4):
+            cand, reached = rollout_states(self._net, self._norm, self._cfg,
+                                           jax.random.PRNGKey((base + t) & 0x7fffffff))
+            s0 = cand[0]
+            dist = int(abs(s0.agent_pos[0] - s0.goal_pos[0]) + abs(s0.agent_pos[1] - s0.goal_pos[1]))
+            # rank: solved-and-not-trivial first, then by distance travelled
+            score = (1 if (reached and dist >= 8) else 0, dist)
+            if best is None or score > best[0]:
+                best = (score, cand, reached, dist)
+        _, states, reached, dist = best
+        fog = self.fog and self._cfg.fog_enabled
+        grid = f"{self._cfg.height}x{self._cfg.width}{' fog' if self._cfg.fog_enabled else ''}"
+        tag = f"{grid} · start {dist} away · {'SOLVED' if reached else 'searching'} in {len(states) - 1}"
+        return episode_gif_bytes(states, fps=6, show_fog=fog, title=tag)  # (bytes, playback_ms)
+
+    def _prefetch(self):
+        """Background render of the NEXT episode, so the page never waits between replays."""
+        try:
+            with self._render_lock:
+                if self._maybe_reload():
+                    out = self._render_episode()
+                    with self._cache_lock:
+                        self._cache = out
+        finally:
+            self._prefetching = False
+
+    def _kick_prefetch(self):
+        if not self._prefetching:
+            self._prefetching = True
+            threading.Thread(target=self._prefetch, daemon=True).start()
+
     def episode_gif(self):
-        with self._lock:
+        # serve the newest pre-rendered episode INSTANTLY (never blocks on a render in progress);
+        # if the background render hasn't finished, the same replay repeats once — better than a
+        # frozen page. Only the very first request renders synchronously.
+        with self._cache_lock:
+            cached = self._cache
+        if cached is not None:
+            self._kick_prefetch()
+            return cached
+        with self._render_lock:
             if not self._maybe_reload():
                 return None
-            # A random maze can spawn the agent right next to the goal -> a trivial 3-step solve that
-            # looks like "nothing happened". Search a few mazes and show a REPRESENTATIVE one: prefer
-            # a SOLVED episode where the agent actually travelled a distance; else the longest attempt.
-            base = int(time.time() * 1000) & 0x7fffffff
-            best = None
-            for t in range(6):
-                cand, reached = rollout_states(self._net, self._norm, self._cfg,
-                                               jax.random.PRNGKey((base + t) & 0x7fffffff))
-                s0 = cand[0]
-                dist = int(abs(s0.agent_pos[0] - s0.goal_pos[0]) + abs(s0.agent_pos[1] - s0.goal_pos[1]))
-                # rank: solved-and-not-trivial first, then by distance travelled
-                score = (1 if (reached and dist >= 8) else 0, dist)
-                if best is None or score > best[0]:
-                    best = (score, cand, reached, dist)
-            _, states, reached, dist = best
-            fog = self.fog and self._cfg.fog_enabled
-            grid = f"{self._cfg.height}x{self._cfg.width}{' fog' if self._cfg.fog_enabled else ''}"
-            tag = f"{grid} · start {dist} away · {'SOLVED' if reached else 'searching'} in {len(states) - 1}"
-            return episode_gif_bytes(states, fps=6, show_fog=fog, title=tag)  # (bytes, playback_ms)
+            out = self._render_episode()
+        with self._cache_lock:
+            self._cache = out
+        self._kick_prefetch()
+        return out
 
     def status(self):
         upd = self._meta.get("update") if self._meta else None
@@ -208,6 +243,7 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nstopped")
+        os._exit(0)  # hard-exit: a daemon thread may be mid-render (jax); normal teardown aborts
 
 
 if __name__ == "__main__":
