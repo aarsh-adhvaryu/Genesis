@@ -3,7 +3,7 @@
 Self-contained (reuses generate for walls + portfolio for search), so v1 is untouched. The controller
 picks among COMPLETE, budget-capped search algorithms and then walks the route they produce:
 
-  A0 Idle        no-op (cost 0) — always legal so a valid action exists
+  A0 Idle        no-op, but burns life-support energy (idling isn't free — the v2-idle fix)
   A1 Plan-A*     run A* over the fog-known map (unknown=passable) -> store a route
   A2 Plan-Dijk   run Dijkstra (optimal, heuristic-agnostic — wins where A*'s heuristic lies)
   A3 Plan-Greedy run greedy best-first (cheap, rough)
@@ -38,10 +38,17 @@ N_PRIM_V2 = 6
 _ALGO_OF = {A_ASTAR: ASTAR, A_DIJKSTRA: DIJKSTRA, A_GREEDY: GREEDY}
 
 # --- energy economy (tunable). Planning is priced per node expanded; the budget must BIND. ---
-PLAN_UNIT = 0.4      # energy per node expanded (Dijkstra expands most -> costs most)
+PLAN_UNIT = 0.2      # energy per node expanded (halved so A*/Dijkstra are affordable CHOICES, not
+                     # just greedy); Dijkstra still expands most -> still costs most.
 FOLLOW_MOVE = 1.0    # energy per Follow step, scaled by (1+visits) revisit penalty
 SENSE_COST = 5.0     # flat, like v1 P8
 FOLLOW_STEPS = 8     # cells walked per Follow call
+IDLE_FACTOR = 2.0    # Idle energy cost = IDLE_FACTOR * b0/max_steps, so pure idling exhausts the
+                     # budget in ~max_steps/IDLE_FACTOR steps — it can't sit out a hard map for free.
+
+
+def _idle_cost(cfg: EnvConfig) -> float:
+    return IDLE_FACTOR * cfg.b0 / cfg.max_steps
 
 
 def plan_budget(cfg: EnvConfig) -> int:
@@ -133,7 +140,7 @@ def _do_sense(state: PortfolioState, cfg: EnvConfig) -> PortfolioState:
 def apply_v2(state: PortfolioState, action: jax.Array, cfg: EnvConfig) -> PortfolioState:
     """Dispatch one v2 primitive via lax.switch (only the chosen branch runs — Plans are expensive)."""
     branches = (
-        lambda s: s,                                     # A0 Idle
+        lambda s: s.replace(energy=s.energy - _idle_cost(cfg)),  # A0 Idle burns life-support energy
         lambda s: _do_plan(s, ASTAR, cfg),               # A1 Plan-A*
         lambda s: _do_plan(s, DIJKSTRA, cfg),            # A2 Plan-Dijkstra
         lambda s: _do_plan(s, GREEDY, cfg),              # A3 Plan-Greedy

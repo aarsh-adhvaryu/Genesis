@@ -23,6 +23,14 @@ def test_reset_has_empty_plan_and_full_budget():
     assert bool((np.asarray(s.route_dir) == -1).all())          # no route yet
 
 
+def test_idle_burns_life_support_energy():
+    """The v2-idle fix: doing nothing is no longer free, so the agent can't sit out hard maps."""
+    s = _reset()
+    ns = V2.apply_v2(s, jnp.int32(V2.A_IDLE), OPEN)
+    assert float(ns.energy) < float(s.energy)                   # idle drains energy
+    assert float(s.energy - ns.energy) == V2._idle_cost(OPEN)   # = IDLE_FACTOR * b0/max_steps
+
+
 def test_plan_astar_finds_route_and_charges_compute():
     s = _reset()
     ns = V2.apply_v2(s, jnp.int32(V2.A_ASTAR), OPEN)
