@@ -77,10 +77,10 @@ def animate_states(states: list, out_path: str, *, fps: int = 6, show_trail: boo
 
 def episode_gif_bytes(states: list, *, fps: int = 6, show_trail: bool = True,
                       show_fog: bool = False, title: str | None = None, max_frames: int = 60) -> bytes:
-    """Render an episode to GIF BYTES in memory (no file) — for the live web dashboard.
+    """Render an episode to GIF bytes in memory (no file) — for the live web dashboard.
 
-    Frames are subsampled to <= max_frames so long episodes stay snappy. Uses PIL directly
-    (each matplotlib frame -> PNG -> PIL image -> assembled GIF), so nothing touches disk.
+    Returns (gif_bytes, playback_ms). Frames are subsampled to <= max_frames so long episodes stay
+    snappy. Uses PIL directly (matplotlib frame -> PNG -> PIL -> GIF), so nothing touches disk.
     """
     import io
 
@@ -110,7 +110,9 @@ def episode_gif_bytes(states: list, *, fps: int = 6, show_trail: bool = True,
     out = io.BytesIO()
     imgs[0].save(out, format="GIF", save_all=True, append_images=imgs[1:],
                  duration=durations, loop=0)
-    return out.getvalue()
+    # return the total playback time too, so the live dashboard can let a replay FINISH before
+    # swapping in the next episode (otherwise the page cuts the movie mid-scene)
+    return out.getvalue(), sum(durations)
 
 
 def save_grid(state: SearchState, path: str, title: str | None = None, show_trail: bool = False) -> str:

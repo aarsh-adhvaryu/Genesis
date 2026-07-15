@@ -30,33 +30,50 @@ from genesis.visualize import _cfg_from_meta, rollout_states
 
 _PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GENESIS — live</title>
 <style>
- body{{background:#111;color:#eee;font-family:system-ui,sans-serif;margin:0;padding:24px;text-align:center}}
- h1{{font-weight:600;letter-spacing:.02em}} .sub{{color:#9aa;margin-top:-8px}}
- .row{{display:flex;gap:24px;justify-content:center;flex-wrap:wrap;margin-top:16px}}
- .card{{background:#1b1b1b;border:1px solid #333;border-radius:12px;padding:14px}}
- img{{border-radius:8px;background:#000;max-width:92vw}} .k{{color:#7fd1a0}} #status{{margin-top:10px;color:#bcd}}
+ body{background:#111;color:#eee;font-family:system-ui,sans-serif;margin:0;padding:24px;text-align:center}
+ h1{font-weight:600;letter-spacing:.02em} .sub{color:#9aa;margin-top:-8px}
+ .row{display:flex;gap:24px;justify-content:center;flex-wrap:wrap;margin-top:16px}
+ .card{background:#1b1b1b;border:1px solid #333;border-radius:12px;padding:14px}
+ img{border-radius:8px;background:#000;max-width:92vw} .k{color:#7fd1a0} #status{margin-top:10px;color:#bcd}
 </style></head><body>
  <h1>GENESIS — watching the bot</h1>
- <div class="sub">{ckpt} · refreshes every {every}s · rendered in memory (nothing saved)</div>
+ <div class="sub">__CKPT__ · each replay plays to the end, then the next episode loads · nothing saved</div>
  <div id="status">connecting…</div>
  <div class="row">
    <div class="card"><div>current agent solving a fresh maze</div><img id="ep" width="440" height="440"></div>
    <div class="card"><div>learning curve</div><img id="cv" width="440" height="330"></div>
  </div>
 <script>
- const every={every};
- function bust(u){{return u+'?t='+Date.now();}}
- function refresh(){{
-   document.getElementById('ep').src=bust('/episode.gif');
+ const every=__EVERY__;
+ function bust(u){return u+'?t='+Date.now();}
+ function refreshMeta(){
    document.getElementById('cv').src=bust('/curve.png');
-   fetch(bust('/status')).then(r=>r.json()).then(d=>{{
+   fetch(bust('/status')).then(r=>r.json()).then(d=>{
      document.getElementById('status').innerHTML =
        'iter <span class=k>'+(d.update??'—')+'</span> · protagonist success <span class=k>'+
        (d.success!=null?(100*d.success).toFixed(1)+'%':'—')+'</span> · mean regret <span class=k>'+
        (d.regret!=null?d.regret.toFixed(2):'—')+'</span>';
-   }}).catch(()=>{{document.getElementById('status').innerText='waiting for a checkpoint…';}});
- }}
- refresh(); setInterval(refresh, every*1000);
+   }).catch(()=>{document.getElementById('status').innerText='waiting for a checkpoint…';});
+ }
+ // episode loop: fetch a replay, let it PLAY TO THE END (server reports its duration in
+ // X-Playback-Ms), only then fetch the next episode — no more mid-scene restarts.
+ async function loopEp(){
+   let wait = 3000;
+   try{
+     const r = await fetch(bust('/episode.gif'));
+     const ms = parseInt(r.headers.get('X-Playback-Ms')) || 8000;
+     const b = await r.blob();
+     if(b.size > 0){
+       const img = document.getElementById('ep');
+       if(img.dataset.old) URL.revokeObjectURL(img.dataset.old);
+       const u = URL.createObjectURL(b);
+       img.src = u; img.dataset.old = u;
+       wait = ms + 300;
+     }
+   }catch(e){}
+   setTimeout(loopEp, wait);
+ }
+ refreshMeta(); loopEp(); setInterval(refreshMeta, every*1000);
 </script></body></html>"""
 
 
@@ -103,7 +120,7 @@ class _Live:
             fog = self.fog and self._cfg.fog_enabled
             grid = f"{self._cfg.height}x{self._cfg.width}{' fog' if self._cfg.fog_enabled else ''}"
             tag = f"{grid} · start {dist} away · {'SOLVED' if reached else 'searching'} in {len(states) - 1}"
-            return episode_gif_bytes(states, fps=6, show_fog=fog, title=tag)
+            return episode_gif_bytes(states, fps=6, show_fog=fog, title=tag)  # (bytes, playback_ms)
 
     def status(self):
         upd = self._meta.get("update") if self._meta else None
@@ -145,21 +162,26 @@ def _handler(live, every):
         def log_message(self, *a):  # quiet
             pass
 
-        def _send(self, body, ctype):
+        def _send(self, body, ctype, headers=None):
             self.send_response(200); self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.send_header("Content-Length", str(len(body)))
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
             self.wfile.write(body)
 
         def do_GET(self):
             path = self.path.split("?")[0]
             if path == "/":
-                self._send(_PAGE.format(ckpt=live.ckpt, every=every).encode(), "text/html")
+                page = _PAGE.replace("__CKPT__", live.ckpt).replace("__EVERY__", str(every))
+                self._send(page.encode(), "text/html")
             elif path == "/episode.gif":
-                gif = live.episode_gif()
-                if gif is None:
+                res = live.episode_gif()
+                if res is None:
                     self._send(b"", "image/gif")
                 else:
-                    self._send(gif, "image/gif")
+                    gif, ms = res
+                    self._send(gif, "image/gif", {"X-Playback-Ms": str(ms)})
             elif path == "/curve.png":
                 self._send(live.curve_png(), "image/png")
             elif path == "/status":
