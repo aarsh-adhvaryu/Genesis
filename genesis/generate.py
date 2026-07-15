@@ -51,8 +51,8 @@ WALL = jnp.int8(1)
 GOAL = jnp.int8(2)
 
 # Topology family ids (GenParams.topology)
-TOPO_RANDOM, TOPO_ROOMS, TOPO_MAZE = 0, 1, 2
-N_TOPOLOGIES = 3
+TOPO_RANDOM, TOPO_ROOMS, TOPO_MAZE, TOPO_COMB = 0, 1, 2, 3
+N_TOPOLOGIES = 4
 _MAX_ROOMS = 4  # static unroll bound for the rooms builder (cfg.n_rooms_max must be <= this)
 
 # 4-neighborhood direction set: up, down, left, right (row, col)
@@ -252,6 +252,33 @@ def _walls_maze(key: jax.Array, p: GenParams, cfg: EnvConfig) -> jax.Array:
     return ~free
 
 
+def _walls_comb(key: jax.Array, p: GenParams, cfg: EnvConfig) -> jax.Array:
+    """COMB (composition-forcing): a spine corridor with vertical dead-end teeth of random height.
+
+    Everything is wall except: a spine row (near one edge) and, on every other interior column, a
+    tooth carved from a random top row down to the spine. Teeth connect ONLY at the spine, so the
+    compass lures the agent up a tooth toward the goal's row into a dead end it must back out of —
+    gradient descent provably wastes budget whenever agent and goal sit in different teeth (the common
+    case under random R* placement). `maze_bias` picks the spine edge (bottom vs top) for variety.
+
+    Fully vectorized (one random per-column top row); no line-of-sight or recursion.
+    """
+    H, W = cfg.height, cfg.width
+    rows = jnp.arange(H)[:, None]
+    cols = jnp.arange(W)[None, :]
+    k_top = key
+    bottom = p.maze_bias >= 0.5                 # reuse a knob: spine at the bottom vs the top
+    spine = jnp.where(bottom, H - 2, 1)
+    is_tooth = (cols % 2 == 0) & (cols >= 2) & (cols <= W - 3)
+    # per-column random tooth top (only meaningful on tooth columns); teeth span [near-spine .. tip]
+    tip = jax.random.randint(k_top, (1, W), 2, H - 2)
+    lo = jnp.minimum(tip, spine)
+    hi = jnp.maximum(tip, spine)
+    tooth = is_tooth & (rows >= lo) & (rows <= hi)
+    spine_cells = (rows == spine) & (cols >= 1) & (cols <= W - 2)
+    return ~(tooth | spine_cells)               # border is OR-ed in by build_from_params
+
+
 def _braid(key: jax.Array, walls: jax.Array, p: GenParams, cfg: EnvConfig) -> jax.Array:
     """Dead-end removal: dead end (free, <=1 free neighbor) opens one eligible wall w.p. braid_p.
 
@@ -291,7 +318,8 @@ def build_from_params(key: jax.Array, params: GenParams, cfg: EnvConfig) -> Sear
     k_fam, k_braid, k_finish = jax.random.split(key, 3)
     H, W = cfg.height, cfg.width
 
-    branches = tuple(partial(f, cfg=cfg) for f in (_walls_random, _walls_rooms, _walls_maze))
+    branches = tuple(partial(f, cfg=cfg)
+                     for f in (_walls_random, _walls_rooms, _walls_maze, _walls_comb))
     walls = lax.switch(jnp.clip(params.topology, 0, N_TOPOLOGIES - 1), branches, k_fam, params)
 
     # always-solid border, applied BEFORE braiding so braid's 2-step rule can never breach it

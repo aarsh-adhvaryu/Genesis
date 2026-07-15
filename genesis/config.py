@@ -41,8 +41,9 @@ class EnvConfig:
     wall_density_max: float = 0.25
 
     # --- Topology families (Phase A.1): which families DR samples, and their knob ranges.
-    # 0 random / 1 rooms / 2 maze. Exp C (zero-shot transfer) trains with a SUBSET here and
-    # evaluates on the held-out families. The PAIRED adversary later outputs GenParams directly.
+    # 0 random / 1 rooms / 2 maze / 3 comb (composition-forcing dead-end teeth). Exp C (zero-shot
+    # transfer) trains with a SUBSET here and evaluates on the held-out families. The PAIRED
+    # adversary later outputs GenParams directly.
     topologies: tuple = (0, 1, 2)
     n_rooms_min: int = 2          # rooms per side (n×n room grid), rooms family
     n_rooms_max: int = 4          # must stay <= generate._MAX_ROOMS (static unroll bound)
@@ -100,7 +101,7 @@ class EnvConfig:
         )
 
         # Topology-family knobs (Phase A.1).
-        assert len(self.topologies) > 0 and set(self.topologies) <= {0, 1, 2}, "bad topology set"
+        assert len(self.topologies) > 0 and set(self.topologies) <= {0, 1, 2, 3}, "bad topology set"
         assert 2 <= self.n_rooms_min <= self.n_rooms_max <= 4, "n_rooms must be in [2, 4] (unroll bound)"
         assert 0.0 <= self.door_prob_min <= self.door_prob_max <= 1.0, "bad door-prob range"
         assert 0.0 < self.maze_bias_min <= self.maze_bias_max < 1.0, "bad maze-bias range"

@@ -96,7 +96,8 @@ def component_size_from(grid: np.ndarray, start) -> int:
 # --------------------------------------------------------------------------- solvability (all families)
 def test_solvable_by_construction_every_family():
     """For each family alone, the full production path (generate) yields BFS-solvable maps."""
-    for topo in (TOPO_RANDOM, TOPO_ROOMS, TOPO_MAZE):
+    from genesis.generate import TOPO_COMB
+    for topo in (TOPO_RANDOM, TOPO_ROOMS, TOPO_MAZE, TOPO_COMB):
         cfg_f = dataclasses.replace(cfg, topologies=(topo,))
         n = 150
         states = jax.jit(jax.vmap(generate, in_axes=(0, None)), static_argnums=1)(
@@ -106,6 +107,22 @@ def test_solvable_by_construction_every_family():
         agents, goals = np.asarray(states.agent_pos), np.asarray(states.goal_pos)
         bad = [i for i in range(n) if not independent_bfs_reaches(grids[i], agents[i], goals[i])]
         assert bad == [], f"family {topo}: {len(bad)} unsolvable maps, e.g. idx {bad[:5]}"
+
+
+def test_comb_family_defeats_pure_gradient_mostly():
+    """The comb topology exists to force composition: pure greedy should fail on MOST instances."""
+    import jax.numpy as jnp
+    from genesis.generate import TOPO_COMB, build_from_params, make_gen_params
+    from genesis.primitives import P5_GRADIENT, step_primitive
+    build = jax.jit(build_from_params, static_argnums=2)
+    solved = 0
+    for i in range(24):
+        s = build(jax.random.PRNGKey(i), make_gen_params(topology=TOPO_COMB, braid_p=0.0), cfg)
+        for _ in range(cfg.max_steps):
+            s, r, d = step_primitive(s, jnp.int32(P5_GRADIENT), jnp.int32(0), cfg)
+            if bool(d):
+                solved += bool(r > 0); break
+    assert solved <= 24 * 0.4, f"comb too easy for gradient ({solved}/24 solved) — not composition-forcing"
 
 
 def test_mixed_family_generate_borders_and_goal():
