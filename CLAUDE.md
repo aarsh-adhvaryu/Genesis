@@ -186,15 +186,44 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   (u_trap/comb → flip-flops WallFollow↔Gradient, can't sustain a perimeter trace; decoy → 36%
   A*Expand; memory 0%) — honest evidence PAIRED-on-procedural does NOT induce memory composition.
   10 tests (independent-BFS solvability + gradient-defeat + fog). `runs/compmap_*.png` previews.
-- **Resume here — options (user-directed):** (1) **train ON composition-forcing structures** (add to
-  a PLR buffer / curriculum) and re-measure whether memory/Commit wake up = the direct thesis test;
-  (2) **Robust PLR** baseline (regret-scored `GenParams` replay, preempts #1 reviewer ask);
-  (3) **fix over-planning** (Commit under-use / plan-forever loop) — maybe cost-shape A*Expand or
-  reward committing. Cleanups TODO: shared held-out eval set for the curriculum gate;
-  `lambda_budget>0` post-navigation fine-tune. NOTE: search primitives plan over the **known** map,
-  unknown=**passable**; reactive movers read the true grid.
-- **GPU: WORKING (2026-07-14)** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti). (Prior WSL NVML
-  outage resolved via `wsl --shutdown`; if it recurs, that's the fix.)
+- [x] **Trained ON comb (2026-07-15) → DEGENERATE COLLAPSE (key result):** warm-started the iter-1500
+  agent on pure-comb fog maps, 120 iters. Success fell 52%→5%, **moving fell 31%→2%, A*Expand rose
+  to 98%.** The agent hid in A*Expand (a non-moving, never-fails atom) to dodge the pain of failed
+  movement = a "plan-forever" local optimum. TWO design flaws exposed: (a) the planning atoms
+  (P3/P4/P10) have **no consumption limit** → a free "think" action becomes avoidance; (b)
+  goal-distance **shaping fights the task** (comb needs moving AWAY first). ⇒ user reframed the whole
+  primitive design.
+- **DECISION (user, 2026-07-15): GENESIS v2 = algorithm-PORTFOLIO redesign** (see
+  `docs/Portfolio_Redesign_Proposal_2026-07.md`). Sub-algorithmic atoms → **complete, budget-capped
+  search algorithms** the controller SELECTS among (A*/Dijkstra/Greedy/RRT — different maps favor
+  different ones) + one **Follow** command; scale maps to **128×128** (fewer parallel envs) so the
+  budget can't afford full optimal search and the choice matters; thesis → "learn to select/switch
+  search algorithms under a joint compute+physical budget, approaching/【beating】 the per-map Virtual
+  Best Solver" (achievable only in the fog+budget regime — which we have). Right-angle grids ok,
+  complexity can grow. Reuses ~80% infra; rebuilds the primitive layer + map scale + framing. This is
+  the Google-Maps analogy arriving as a concrete design.
+- [x] **v2 build so far (2026-07-15, CPU-only — see crash note):** (1) `cfg.floodfill_iters` caps the
+  solvability flood-fill for big maps (128×128 reset 122ms→14ms, still 0/8 unsolvable; capping only
+  shrinks R*, solvability safe). (2) **`genesis/portfolio.py`** — the generic budget-capped best-first
+  kernel: one `best_first(passable,start,goal,mode,budget,cfg)` with swappable priority key = A*/
+  Dijkstra/Greedy; returns cost + parent + a **forward `route_dir`** (reconstructed) + found +
+  n_expanded; `follow_route` walks it. 10 tests green (optimality vs BFS, budget-cap partial, greedy≤
+  Dijkstra expansions, vmap). Also comb is now topology family 3 (`_walls_comb`, 82% gradient-defeating).
+- **Resume here (GENESIS v2 env integration) — NEXT:** (1) extend state with `came_from/route_dir/
+  plan_found/last_algo/plan_budget_left` (new `PortfolioState` or add fields — decide); (2) wire
+  **Plan-A*/Plan-Dijkstra/Plan-Greedy** primitives (call `best_first` over the fog-known-optimistic
+  map, charge energy = n_expanded × unit) + **Follow** (walk `route_dir`, flag on wall-surprise →
+  re-plan) + Sense/Explore/Idle; (3) obs carries route summary + last-algo + budget; retune b0/costs
+  at 128×128 so the budget BINDS (full Dijkstra unaffordable, greedy affordable); (4) portfolio
+  BASELINES (each algo alone) + VBS oracle for the "beats all" measurement. Keep v1 primitives
+  importable for ablation. THEN train (GPU) + the dashboard already visualizes it.
+- **⚠️ CRASH INSTABILITY (2026-07-15): the laptop REBOOTS under GPU load** — happened repeatedly, even
+  on a short 128×128 benchmark. Root cause looks like power/thermal, not code. **Work CPU-only**
+  (`JAX_PLATFORMS=cpu` for tests/builds) until the hardware is stable; defer all training. Commit
+  often (a hard reboot once zeroed a git object — recovered). When stable, ensure plugged in and
+  start light (`GENESIS_ENVS=32`). Git integrity checked clean after each crash so far.
+- **GPU: works when it runs** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti) — but see CRASH note; the
+  instability, not visibility, is the current blocker. (Prior WSL NVML outage fix: `wsl --shutdown`.)
 - **BANKED IDEA (user, 2026-07-15) — "Google-Maps routing" domain:** RL orchestrating the routing
   toolbox on road-network-style worlds. Decision = **Option A, stay the course**: use the routing
   analogy in the paper's FRAMING ("resource-rational search — compose operations vs run one
