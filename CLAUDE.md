@@ -170,14 +170,29 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   from a curriculum ckpt, adversary warmup, log/eval/ckpt). Locked: 3 players, no two-playerize.
   Smoke-runs end-to-end (3 iters, all three updates, regret computed, ckpt saved). 88 tests green
   (+3 unit1 range/solvable/steer, +2 unit2, +3 unit3 rollout/REINFORCE-direction/smoke... see file).
-- **Resume here — RUN PAIRED for real** (`python -m genesis.paired`, warm-started from
-  `runs/curriculum/rung4_ckpt`, ~32×32 fog): watch protagonist success + mean_regret + adversary
-  knobs; confirm it doesn't collapse (confidence) and ideally beats the 77% curriculum. Tune
-  `warmup_iters`/`adv_lr`/`n_iters` if unstable. THEN **Robust PLR** (regret-scored `GenParams`
-  replay, ~1 day, often ≥ PAIRED, preempts #1 reviewer ask), **composition-forcing eval maps**
-  (spiral/parallel dead-ends), **week-6 go/no-go**. Cleanups TODO: shared held-out eval set for the
-  curriculum gate; reintroduce `lambda_budget>0` as a post-navigation fine-tune. NOTE: search
-  primitives plan over the **known** map, unknown=**passable**; reactive movers read the true grid.
+- [x] **PAIRED ran (2026-07-15), 1500 iters, warm-started from rung4:** protagonist plateaus ~55%
+  greedy on the adversary's maps, **mean_regret rose 3→~12** (adversary genuinely hardening maps),
+  entropy ~2.9 (not collapsed). Live dashboard = `python -m genesis.watch` (3 replays + primitive
+  usage + solved/failed split). **KEY DIAGNOSTIC (256-ep greedy):** clean behavioural split —
+  SOLVED eps (avg 39 steps) **90% moving**, mostly Gradient/WallFollow; FAILED eps (avg 131 steps)
+  only **18% moving**, **54% A*Expand + 28% Idle, Commit just 3%** ⇒ failure mode = **over-planning /
+  plan-forever**: it expands the A* frontier but rarely COMMITS (P3→P11 composition broken), and
+  memory (P6/P7/P9) is ~0% throughout (procedural maps never force it).
+- [x] **Composition-forcing eval maps built (2026-07-15) — `genesis/eval_maps.py`:** hand-designed,
+  solvable-by-construction (explicit agent/goal, R* asserted), parametric in H×W: **u_trap** (wall +
+  single offset gap; compass points through the wall), **comb** (bottom spine + vertical dead-end
+  teeth luring the agent up), **decoy_pocket** (goal in a pocket whose only opening faces away).
+  All three provably **defeat pure gradient** (tested). Trained iter-1500 agent **FAILS all three**
+  (u_trap/comb → flip-flops WallFollow↔Gradient, can't sustain a perimeter trace; decoy → 36%
+  A*Expand; memory 0%) — honest evidence PAIRED-on-procedural does NOT induce memory composition.
+  10 tests (independent-BFS solvability + gradient-defeat + fog). `runs/compmap_*.png` previews.
+- **Resume here — options (user-directed):** (1) **train ON composition-forcing structures** (add to
+  a PLR buffer / curriculum) and re-measure whether memory/Commit wake up = the direct thesis test;
+  (2) **Robust PLR** baseline (regret-scored `GenParams` replay, preempts #1 reviewer ask);
+  (3) **fix over-planning** (Commit under-use / plan-forever loop) — maybe cost-shape A*Expand or
+  reward committing. Cleanups TODO: shared held-out eval set for the curriculum gate;
+  `lambda_budget>0` post-navigation fine-tune. NOTE: search primitives plan over the **known** map,
+  unknown=**passable**; reactive movers read the true grid.
 - **GPU: WORKING (2026-07-14)** — JAX sees `CudaDevice(id=0)` (RTX 5070 Ti). (Prior WSL NVML
   outage resolved via `wsl --shutdown`; if it recurs, that's the fix.)
 - **BANKED IDEA (user, 2026-07-15) — "Google-Maps routing" domain:** RL orchestrating the routing
