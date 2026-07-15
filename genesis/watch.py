@@ -141,11 +141,14 @@ _PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GENESIS — l
  function refreshMeta(){
    document.getElementById('cv').src=bust('/curve.png');
    fetch(bust('/status')).then(r=>r.json()).then(d=>{
+     const regret = d.regret!=null ? ' · mean regret <span class=k>'+d.regret.toFixed(2)+'</span>' : '';
+     const lr = d.lr!=null ? ' · lr <span class=k>'+d.lr.toExponential(2)+'</span>' : '';
+     const ent = d.entropy!=null ? ' · entropy <span class=k>'+d.entropy.toFixed(2)+'</span>' : '';
      document.getElementById('status').innerHTML =
-       'iter <span class=k>'+(d.update??'—')+'</span> · protagonist success <span class=k>'+
-       (d.success!=null?(100*d.success).toFixed(1)+'%':'—')+'</span> · mean regret <span class=k>'+
-       (d.regret!=null?d.regret.toFixed(2):'—')+'</span> · training envs in parallel <span class=k>'+
-       (d.n_envs??'—')+'</span> · eval batch <span class=k>'+(d.eval_eps??'—')+'</span>';
+       'iter <span class=k>'+(d.update??'—')+'</span> · success <span class=k>'+
+       (d.success!=null?(100*d.success).toFixed(1)+'%':'—')+'</span>'+regret+lr+ent+
+       ' · envs <span class=k>'+(d.n_envs??'—')+'</span> · eval batch <span class=k>'+
+       (d.eval_eps??'—')+'</span>';
    }).catch(()=>{document.getElementById('status').innerText='waiting for a checkpoint…';});
    fetch(bust('/prims')).then(r=>r.json()).then(d=>{
      if(!d.usage) return;
@@ -309,16 +312,19 @@ class _Live:
                 n_envs = json.load(open(self.run_cfg)).get("n_envs")
             except Exception:
                 pass
+        lr = ent = None
         if os.path.exists(self.metrics):
             try:
                 last = json.loads(open(self.metrics).read().strip().splitlines()[-1])
                 succ = last.get("protag_success", last.get("greedy_success"))
                 reg = last.get("mean_regret")
+                lr = last.get("lr")
+                ent = last.get("entropy") or last.get("protag_entropy")
                 upd = last.get("step", upd)
             except Exception:
                 pass
-        return {"update": upd, "success": succ, "regret": reg, "n_envs": n_envs,
-                "eval_eps": self.prim_eps}
+        return {"update": upd, "success": succ, "regret": reg, "lr": lr, "entropy": ent,
+                "n_envs": n_envs, "eval_eps": self.prim_eps}
 
     def curve_png(self):
         import matplotlib

@@ -126,7 +126,8 @@ def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, 
     key, k_net, k_reset = jax.random.split(key, 3)
     net = ActorCritic(obs_size_v2(cfg), N_PRIM_V2, 1, hidden=hidden, key=k_net)   # dir width 1 (unused)
     norm = init_norm(obs_size_v2(cfg))
-    optimizer = make_optimizer(ppo_cfg, n_updates * ppo_cfg.n_epochs * ppo_cfg.n_minibatches)
+    n_opt_steps = n_updates * ppo_cfg.n_epochs * ppo_cfg.n_minibatches
+    optimizer = make_optimizer(ppo_cfg, n_opt_steps)
     opt_state = optimizer.init(eqx.filter(net, eqx.is_array))
     states = jax.vmap(reset_v2, in_axes=(0, None))(jax.random.split(k_reset, n_envs), cfg)
 
@@ -138,9 +139,19 @@ def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, 
     train_step = make_train_step(cfg, ppo_cfg, horizon, optimizer)
     evaluate = make_greedy_eval(cfg, n_eval)
 
+    # metrics.jsonl (+ config.json) so the live dashboard has a curve + status line for v2 runs
+    from genesis.instrument import RunLogger
+    logger = RunLogger(tag, {"tag": tag, "n_envs": n_envs, "horizon": horizon, "n_updates": n_updates,
+                             "hidden": hidden, "base_lr": ppo_cfg.lr, "size": cfg.height, "v2": True},
+                       runs_dir=RUNS_DIR)
+
+    def _lr_at(update):   # linear anneal used by make_optimizer: lr = base * (1 - opt_steps/total)
+        frac = (update * ppo_cfg.n_epochs * ppo_cfg.n_minibatches) / max(n_opt_steps, 1)
+        return ppo_cfg.lr * max(0.0, 1.0 - frac)
+
     print(f"GENESIS v2 [{tag}] | env {cfg.height}x{cfg.width} | {n_envs} envs x T{horizon} | "
           f"{n_updates} updates | device {jax.devices()[0].platform}")
-    print(f"{'upd':>4} | {'greedy succ%':>12} | {'mean_r':>8} | {'entropy':>7} | {'sec':>5}")
+    print(f"{'upd':>4} | {'greedy succ%':>12} | {'mean_r':>8} | {'entropy':>7} | {'lr':>8} | {'sec':>5}")
     hist_upd, hist_succ = [], []
     t0 = time.perf_counter()
     for i in range(start + 1, n_updates + 1):
@@ -148,12 +159,18 @@ def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, 
         if i % eval_every == 0 or i == 1:
             key, k_eval = jax.random.split(key)
             succ = float(evaluate(net, k_eval, norm))
+            lr = _lr_at(i)
             hist_upd.append(i); hist_succ.append(succ)
             print(f"{i:>4} | {succ*100:>11.1f} | {float(diag['mean_reward']):>8.3f} | "
-                  f"{float(diag['entropy']):>7.3f} | {time.perf_counter()-t0:>5.1f}", flush=True)
+                  f"{float(diag['entropy']):>7.3f} | {lr:>8.2e} | {time.perf_counter()-t0:>5.1f}",
+                  flush=True)
+            logger.log(i, {"greedy_success": succ, "mean_reward": diag["mean_reward"],
+                           "entropy": diag["entropy"], "approx_kl": diag["approx_kl"],
+                           "lr": lr, "sec": time.perf_counter() - t0})
             # crash-resilient: latest agent (for watching) + full resume state, every eval
             save_v2_checkpoint(os.path.join(base, "ckpt"), net, norm, cfg, hidden, seed, i)
             _save_resume(resume_dir, net, opt_state, norm, i, key)
+    logger.close()
 
     import matplotlib
     matplotlib.use("Agg")
