@@ -209,14 +209,24 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   Dijkstra/Greedy; returns cost + parent + a **forward `route_dir`** (reconstructed) + found +
   n_expanded; `follow_route` walks it. 10 tests green (optimality vs BFS, budget-cap partial, greedy≤
   Dijkstra expansions, vmap). Also comb is now topology family 3 (`_walls_comb`, 82% gradient-defeating).
-- **Resume here (GENESIS v2 env integration) — NEXT:** (1) extend state with `came_from/route_dir/
-  plan_found/last_algo/plan_budget_left` (new `PortfolioState` or add fields — decide); (2) wire
-  **Plan-A*/Plan-Dijkstra/Plan-Greedy** primitives (call `best_first` over the fog-known-optimistic
-  map, charge energy = n_expanded × unit) + **Follow** (walk `route_dir`, flag on wall-surprise →
-  re-plan) + Sense/Explore/Idle; (3) obs carries route summary + last-algo + budget; retune b0/costs
-  at 128×128 so the budget BINDS (full Dijkstra unaffordable, greedy affordable); (4) portfolio
-  BASELINES (each algo alone) + VBS oracle for the "beats all" measurement. Keep v1 primitives
-  importable for ablation. THEN train (GPU) + the dashboard already visualizes it.
+- [x] **v2 env + training RUNNABLE (2026-07-15, CPU-validated):** `genesis/portfolio_env.py` —
+  `PortfolioState` + `reset_v2/obs_v2/step_v2/action_mask_v2`; actions = Idle, Plan-A*, Plan-Dijkstra,
+  Plan-Greedy, Follow, Sense (`N_PRIM_V2=6`). **v1-collapse FIX baked in:** a Plan costs energy =
+  n_expanded × `PLAN_UNIT` (thinking isn't free; Dijkstra dear, greedy cheap → budget forces Follow).
+  Search over fog-known (unknown=passable); Follow executes on the TRUE grid, drops the plan on a
+  wall-surprise → re-plan. `genesis/train_v2.py` = full PPO (reuses network/ppo/normalizer/GAE;
+  dir-head width 1, unused) + `save/load_v2_checkpoint`. Runs end-to-end on CPU (reward↑, entropy↓,
+  ckpt round-trips). 19 v2 tests green (10 kernel + 9 env). **Run:**
+  `GENESIS_SIZE=128 GENESIS_ENVS=32 python -m genesis.train_v2` (once hardware stable).
+- **Resume here (GENESIS v2 — remaining) — NEXT:** (1) **train it** at 128 on GPU and watch the curve;
+  retune `PLAN_UNIT`/`b0`/`FOLLOW_STEPS`/`shaping_coef` so the budget BINDS (full Dijkstra not always
+  affordable) and success climbs; (2) **portfolio BASELINES** (each algo alone under identical energy
+  accounting) + **VBS oracle** (per-map best single algo) — the "beats all options" yardstick:
+  approach-VBS = learned selection (guaranteed result), exceed-VBS = a genuinely novel procedure
+  (upside), only possible under fog+budget; (3) **v2 dashboard/visualiser** (current watch.py is v1;
+  add a v2 rollout so the maze + which-algorithm-when is watchable); (4) primitive-usage mining
+  (which algo per map class) = the "did it discover an algorithm" evidence. Optionally add Plan-RRT /
+  Explore. v1 stays intact + importable for ablation.
 - **⚠️ CRASH INSTABILITY (2026-07-15): the laptop REBOOTS under GPU load** — happened repeatedly, even
   on a short 128×128 benchmark. Root cause looks like power/thermal, not code. **Work CPU-only**
   (`JAX_PLATFORMS=cpu` for tests/builds) until the hardware is stable; defer all training. Commit
