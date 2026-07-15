@@ -83,7 +83,7 @@ def _collect_prims_v2(net, norm, cfg, key, n_eps):
         states, rew, done = jax.vmap(step_v2, in_axes=(0, 0, None))(states, acts, cfg)
         return states, (acts, done, rew)
 
-    _, (acts, done, rew) = lax.scan(body, states, None, length=cfg.max_steps)
+    _, (acts, done, rew) = jax.lax.scan(body, states, None, length=cfg.max_steps)
     return acts, done, rew
 
 _PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GENESIS — live</title>
