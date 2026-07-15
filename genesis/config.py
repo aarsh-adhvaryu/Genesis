@@ -53,6 +53,9 @@ class EnvConfig:
     maze_bias_max: float = 0.75
     braid_min: float = 0.0        # P(dead end opened into a loop), all families
     braid_max: float = 0.4
+    # solvability flood-fill iteration cap: 0 => exact H*W bound (small maps); for large maps set a
+    # generous multiple of the perimeter, e.g. 4*(H+W). Capping only shrinks R* (still solvable).
+    floodfill_iters: int = 0
 
     # --- Fog of war (Phase A.2): partial observability + P8 Sensor Burst ---
     # OFF by default => `known` is all-True, obs is fully observable, and the existing slice/tests

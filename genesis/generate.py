@@ -156,16 +156,21 @@ def reveal_disc(known: jax.Array, center: jax.Array, radius: int, cfg: EnvConfig
 def flood_fill_reachable(free: jax.Array, goal_pos: jax.Array, cfg: EnvConfig) -> jax.Array:
     """R* — boolean (H,W) mask of cells that can reach `goal_pos` through `free` cells.
 
-    Implements R_{t+1} = (R_t ∪ N(R_t)) ∩ Free for H*W iterations (the convergence bound).
+    Implements R_{t+1} = (R_t ∪ N(R_t)) ∩ Free for `iters` iterations. The exact convergence bound
+    is H*W (a snake through every cell), but that is O((H*W)^2) and dominates large-map resets. For
+    big maps set `cfg.floodfill_iters` to a generous multiple of the perimeter (e.g. 4*(H+W)):
+    capping only SHRINKS the reachable set (a subset of the true R*), so every placed agent is still
+    reachable — solvability is preserved, only the maximum agent↔goal path distance is bounded.
     """
     H, W = cfg.height, cfg.width
+    iters = H * W if cfg.floodfill_iters <= 0 else min(cfg.floodfill_iters, H * W)
     R0 = jnp.zeros((H, W), dtype=bool).at[goal_pos[0], goal_pos[1]].set(True)
 
     def body(_, R):
         # grow by one ring, then clip to free space (walls block the flood)
         return (R | _neighbors(R)) & free
 
-    return lax.fori_loop(0, H * W, body, R0)
+    return lax.fori_loop(0, iters, body, R0)
 
 
 def _sample_true_cell(key: jax.Array, mask: jax.Array, cfg: EnvConfig) -> jax.Array:
