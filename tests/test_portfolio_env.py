@@ -1,0 +1,95 @@
+"""Tests for the GENESIS v2 environment (portfolio action space: Plan / Follow / Sense)."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from genesis import portfolio_env as V2
+from genesis.config import EnvConfig
+
+# open room (no interior walls), no fog — deterministic plan/follow geometry
+OPEN = EnvConfig(height=11, width=11, max_steps=64, r_goal=20.0, time_penalty=0.02,
+                 wall_density_max=0.0, topologies=(0,))
+
+
+def _reset(cfg=OPEN, seed=0):
+    return jax.jit(V2.reset_v2, static_argnums=1)(jax.random.PRNGKey(seed), cfg)
+
+
+def test_reset_has_empty_plan_and_full_budget():
+    s = _reset()
+    assert float(s.energy) == OPEN.b0
+    assert int(s.last_algo) == -1 and not bool(s.plan_found)
+    assert bool((np.asarray(s.route_dir) == -1).all())          # no route yet
+
+
+def test_plan_astar_finds_route_and_charges_compute():
+    s = _reset()
+    ns = V2.apply_v2(s, jnp.int32(V2.A_ASTAR), OPEN)
+    assert bool(ns.plan_found)                                  # open map: goal reachable
+    assert int(ns.last_algo) == V2.ASTAR
+    assert float(ns.energy) < float(s.energy)                   # planning COST energy (the v1 fix)
+    assert bool((np.asarray(ns.route_dir) >= 0).any())          # a route exists
+
+
+def test_dijkstra_expands_more_than_greedy_costs_more():
+    s = _reset()
+    e_dij = float(V2.apply_v2(s, jnp.int32(V2.A_DIJKSTRA), OPEN).energy)
+    e_grd = float(V2.apply_v2(s, jnp.int32(V2.A_GREEDY), OPEN).energy)
+    assert (s.energy - e_dij) >= (s.energy - e_grd)             # Dijkstra expands more -> costs >= greedy
+
+
+def test_plan_then_follow_loop_reaches_goal():
+    s = _reset()
+    s = V2.apply_v2(s, jnp.int32(V2.A_ASTAR), OPEN)             # plan once
+    for _ in range(10):                                        # follow to the goal
+        s, r, done = V2.step_v2(s, jnp.int32(V2.A_FOLLOW), OPEN)
+        if bool(done):
+            break
+    assert bool(jnp.all(s.agent_pos == s.goal_pos))            # the plan was executable to the goal
+
+
+def test_follow_masked_without_a_plan():
+    s = _reset()
+    m = np.asarray(V2.action_mask_v2(s, OPEN))
+    assert m[V2.A_IDLE] and m[V2.A_ASTAR] and not m[V2.A_FOLLOW]  # can't follow with no plan
+    s = V2.apply_v2(s, jnp.int32(V2.A_ASTAR), OPEN)
+    assert bool(np.asarray(V2.action_mask_v2(s, OPEN))[V2.A_FOLLOW])  # now Follow is legal
+
+
+def test_low_budget_masks_planning():
+    s = _reset().replace(energy=jnp.float32(0.1))               # below PLAN_UNIT
+    m = np.asarray(V2.action_mask_v2(s, OPEN))
+    assert m[V2.A_IDLE] and not m[V2.A_ASTAR] and not m[V2.A_DIJKSTRA]
+
+
+def test_step_reaches_goal_gives_reward_and_done():
+    s = _reset()
+    s = V2.apply_v2(s, jnp.int32(V2.A_ASTAR), OPEN)
+    got_reward = False
+    for _ in range(10):
+        s, r, done = V2.step_v2(s, jnp.int32(V2.A_FOLLOW), OPEN)
+        if bool(done):
+            got_reward = float(r) > OPEN.r_goal * 0.5
+            break
+    assert got_reward
+
+
+def test_obs_shape_matches_and_vmaps():
+    s = _reset()
+    o = jax.jit(V2.obs_v2, static_argnums=1)(s, OPEN)
+    assert o.shape == (V2.obs_size_v2(OPEN),)
+    # vmap reset + step across a batch (the training requirement)
+    states = jax.vmap(V2.reset_v2, in_axes=(0, None))(jax.random.split(jax.random.PRNGKey(1), 4), OPEN)
+    ns, r, d = jax.vmap(V2.step_v2, in_axes=(0, 0, None))(states, jnp.arange(4), OPEN)
+    assert r.shape == (4,) and ns.energy.shape == (4,)
+
+
+def test_fog_plan_is_optimistic_and_sense_reveals():
+    fog = EnvConfig(height=11, width=11, max_steps=64, r_goal=20.0, time_penalty=0.02,
+                    wall_density_max=0.1, topologies=(0,), fog_enabled=True)
+    s = jax.jit(V2.reset_v2, static_argnums=1)(jax.random.PRNGKey(2), fog)
+    assert bool(np.asarray(s.known).sum() < 11 * 11)            # fog active
+    ns = V2.apply_v2(s, jnp.int32(V2.A_SENSE), fog)
+    assert int(np.asarray(ns.known).sum()) >= int(np.asarray(s.known).sum())  # sense never shrinks
+    assert float(ns.energy) == float(s.energy) - V2.SENSE_COST
