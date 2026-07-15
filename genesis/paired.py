@@ -359,7 +359,9 @@ def train_paired(cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, warm_start
         print(f"[paired] RESUMING from iter {start_iter} (of {n_iters}) — {resume_dir}")
 
     logger = RunLogger(tag, {"tag": tag, "seed": seed, "warm_start": bool(warm_start_ckpt),
-                             "warmup_iters": warmup_iters, "adv_lr": adv_lr},
+                             "warmup_iters": warmup_iters, "adv_lr": adv_lr,
+                             "n_envs": n_envs, "horizon": horizon, "n_iters": n_iters,
+                             "eval_every": eval_every},
                        use_wandb=use_wandb, runs_dir=RUNS_DIR)
 
     # fresh states on the adversary's first proposals
