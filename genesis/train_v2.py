@@ -117,8 +117,11 @@ def make_greedy_eval(cfg, n_eval):
 
 
 def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, eval_every=10,
-             n_eval=256, hidden=128, tag="v2", seed=0):
+             n_eval=256, hidden=128, tag="v2", seed=0, resume=True):
     os.makedirs(RUNS_DIR, exist_ok=True)
+    base = os.path.join(RUNS_DIR, tag)
+    os.makedirs(base, exist_ok=True)
+    resume_dir = os.path.join(base, "resume")
     key = jax.random.PRNGKey(seed)
     key, k_net, k_reset = jax.random.split(key, 3)
     net = ActorCritic(obs_size_v2(cfg), N_PRIM_V2, 1, hidden=hidden, key=k_net)   # dir width 1 (unused)
@@ -126,6 +129,11 @@ def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, 
     optimizer = make_optimizer(ppo_cfg, n_updates * ppo_cfg.n_epochs * ppo_cfg.n_minibatches)
     opt_state = optimizer.init(eqx.filter(net, eqx.is_array))
     states = jax.vmap(reset_v2, in_axes=(0, None))(jax.random.split(k_reset, n_envs), cfg)
+
+    start = 0
+    if resume and os.path.isdir(resume_dir):        # continue a crashed/rebooted run
+        net, opt_state, norm, start, key = _load_resume(resume_dir, net, opt_state)
+        print(f"[v2] RESUMING from update {start} (of {n_updates}) — {resume_dir}", flush=True)
 
     train_step = make_train_step(cfg, ppo_cfg, horizon, optimizer)
     evaluate = make_greedy_eval(cfg, n_eval)
@@ -135,7 +143,7 @@ def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, 
     print(f"{'upd':>4} | {'greedy succ%':>12} | {'mean_r':>8} | {'entropy':>7} | {'sec':>5}")
     hist_upd, hist_succ = [], []
     t0 = time.perf_counter()
-    for i in range(1, n_updates + 1):
+    for i in range(start + 1, n_updates + 1):
         net, opt_state, states, key, norm, diag = train_step(net, opt_state, states, key, norm)
         if i % eval_every == 0 or i == 1:
             key, k_eval = jax.random.split(key)
@@ -143,6 +151,9 @@ def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, 
             hist_upd.append(i); hist_succ.append(succ)
             print(f"{i:>4} | {succ*100:>11.1f} | {float(diag['mean_reward']):>8.3f} | "
                   f"{float(diag['entropy']):>7.3f} | {time.perf_counter()-t0:>5.1f}", flush=True)
+            # crash-resilient: latest agent (for watching) + full resume state, every eval
+            save_v2_checkpoint(os.path.join(base, "ckpt"), net, norm, cfg, hidden, seed, i)
+            _save_resume(resume_dir, net, opt_state, norm, i, key)
 
     import matplotlib
     matplotlib.use("Agg")
@@ -152,10 +163,28 @@ def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, 
     ax.set_xlabel("update"); ax.set_ylabel("greedy success %"); ax.set_ylim(0, 100)
     ax.set_title(f"GENESIS v2 [{tag}]"); ax.grid(alpha=0.3)
     fig.tight_layout(); fig.savefig(os.path.join(RUNS_DIR, f"{tag}_curve.png"), dpi=110); plt.close(fig)
-    save_v2_checkpoint(os.path.join(RUNS_DIR, tag, "ckpt"), net, norm, cfg, hidden, seed, n_updates)
+    save_v2_checkpoint(os.path.join(base, "ckpt"), net, norm, cfg, hidden, seed, n_updates)
     print(f"greedy success%: start {hist_succ[0]*100:.1f} -> final {hist_succ[-1]*100:.1f}")
     print(f"saved runs/{tag}_curve.png  |  runs/{tag}/ckpt")
     return net, norm, hist_upd, hist_succ
+
+
+def _save_resume(resume_dir, net, opt_state, norm, update, key):
+    """Full training state (net + optimizer + normalizer + update + PRNG) so a reboot loses <=eval."""
+    import numpy as np
+    os.makedirs(resume_dir, exist_ok=True)
+    eqx.tree_serialise_leaves(os.path.join(resume_dir, "state.eqx"), (net, opt_state))
+    np.savez(os.path.join(resume_dir, "aux.npz"), update=np.int32(update), key=np.asarray(key),
+             mean=np.asarray(norm.mean), var=np.asarray(norm.var), count=np.asarray(norm.count))
+
+
+def _load_resume(resume_dir, net_sk, opt_sk):
+    import numpy as np
+    from genesis.normalizer import RunningNorm
+    net, opt_state = eqx.tree_deserialise_leaves(os.path.join(resume_dir, "state.eqx"), (net_sk, opt_sk))
+    z = np.load(os.path.join(resume_dir, "aux.npz"))
+    norm = RunningNorm(jnp.asarray(z["mean"]), jnp.asarray(z["var"]), jnp.asarray(z["count"]))
+    return net, opt_state, norm, int(z["update"]), jnp.asarray(z["key"])
 
 
 def save_v2_checkpoint(ckpt_dir, net, norm, cfg, hidden, seed, update):

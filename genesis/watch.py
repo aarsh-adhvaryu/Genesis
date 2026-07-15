@@ -39,6 +39,52 @@ from genesis.visualize import _cfg_from_meta, rollout_states
 PRIM_NAMES = ["P0 Idle", "P1 Motor", "P2 WallFollow", "P3 A*Expand", "P4 RRT", "P5 Gradient",
               "P6 MemWrite", "P7 MemRead", "P8 SensorBurst", "P9 Backtrack", "P10 Scout",
               "P11 CommitPath", "P12 Subgoal"]
+PRIM_NAMES_V2 = ["Idle", "Plan-A*", "Plan-Dijkstra", "Plan-Greedy", "Follow", "Sense"]
+
+
+# ---- v2 (portfolio) rollout + analytics (used when the checkpoint's meta has v2=True) ----
+def _greedy_v2(net, norm, state, cfg):
+    import jax.numpy as jnp
+    from genesis.normalizer import normalize
+    from genesis.portfolio_env import action_mask_v2, obs_v2
+    pl, _, _ = net(normalize(norm, obs_v2(state, cfg)))
+    pl = jnp.where(action_mask_v2(state, cfg), pl, -1e9)
+    return jnp.argmax(pl).astype(jnp.int32)
+
+
+def _rollout_states_v2(net, norm, cfg, key):
+    """One greedy v2 episode -> (list of PortfolioState per step, reached)."""
+    import jax.numpy as jnp
+    from genesis.portfolio_env import reset_v2, step_v2
+    step = jax.jit(step_v2, static_argnums=2)
+    act = jax.jit(_greedy_v2, static_argnums=3)
+    state = reset_v2(key, cfg)
+    states, reached = [state], bool(jnp.all(state.agent_pos == state.goal_pos))
+    for _ in range(cfg.max_steps):
+        if reached:
+            break
+        a = act(net, norm, state, cfg)
+        state, r, done = step(state, a, cfg)
+        states.append(state)
+        if bool(done):
+            reached = bool(r > 0)
+            break
+    return states, reached
+
+
+def _collect_prims_v2(net, norm, cfg, key, n_eps):
+    """(T,N) action / done / reward arrays over n_eps greedy v2 episodes (for the usage panel)."""
+    import jax.numpy as jnp
+    from genesis.portfolio_env import reset_v2, step_v2
+    states = jax.vmap(reset_v2, in_axes=(0, None))(jax.random.split(key, n_eps), cfg)
+
+    def body(states, _):
+        acts = jax.vmap(lambda s: _greedy_v2(net, norm, s, cfg))(states)
+        states, rew, done = jax.vmap(step_v2, in_axes=(0, 0, None))(states, acts, cfg)
+        return states, (acts, done, rew)
+
+    _, (acts, done, rew) = lax.scan(body, states, None, length=cfg.max_steps)
+    return acts, done, rew
 
 _PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GENESIS — live</title>
 <style>
@@ -132,6 +178,7 @@ class _Live:
         self.run_cfg = os.path.join(os.path.dirname(ckpt.rstrip("/")), "config.json")
         self._mtime = None
         self._net = self._norm = self._cfg = self._meta = None
+        self._v2 = False
         self._cache_lock = threading.Lock()
         self._episodes = []          # [(gif_bytes, playback_ms, ascii_title), ...]
         self._prims = None           # analytics dict (JSON-ready)
@@ -144,8 +191,17 @@ class _Live:
             return False
         mt = os.path.getmtime(p)
         if mt != self._mtime:
-            self._net, self._norm, self._meta = load_checkpoint(self.ckpt)
-            self._cfg = _cfg_from_meta(self._meta)
+            is_v2 = False
+            mp = os.path.join(self.ckpt, "meta.json")
+            if os.path.exists(mp):
+                is_v2 = bool(json.load(open(mp)).get("v2", False))
+            if is_v2:
+                from genesis.train_v2 import load_v2_checkpoint
+                self._net, self._norm, self._meta, self._cfg = load_v2_checkpoint(self.ckpt)
+            else:
+                self._net, self._norm, self._meta = load_checkpoint(self.ckpt)
+                self._cfg = _cfg_from_meta(self._meta)
+            self._v2 = is_v2
             self._mtime = mt
         return True
 
@@ -173,10 +229,11 @@ class _Live:
     def _render_episode_set(self):
         """Roll 6 fresh mazes, rank by how informative they are, render the top n_show as GIFs."""
         base = int(time.time() * 1000) & 0x7fffffff
+        roll = _rollout_states_v2 if self._v2 else rollout_states
         cands = []
         for t in range(6):
-            states, reached = rollout_states(self._net, self._norm, self._cfg,
-                                             jax.random.PRNGKey((base + t) & 0x7fffffff))
+            states, reached = roll(self._net, self._norm, self._cfg,
+                                   jax.random.PRNGKey((base + t) & 0x7fffffff))
             s0 = states[0]
             dist = int(abs(s0.agent_pos[0] - s0.goal_pos[0]) + abs(s0.agent_pos[1] - s0.goal_pos[1]))
             # informative = solved after a real journey; then long struggles; then the rest
@@ -197,28 +254,34 @@ class _Live:
     # ------------------------------------------------------------------ primitive analytics
     def _prim_stats(self):
         """Fresh greedy eval batch -> usage %, solved/failed split, diversity, never-used."""
-        log = collect_primitive_episodes(self._net, self._cfg, self._norm,
-                                         jax.random.PRNGKey(int(time.time()) & 0x7fffffff),
-                                         n_episodes=self.prim_eps)
-        prim, done, rew = np.asarray(log.primitive), np.asarray(log.done), np.asarray(log.reward)
+        key = jax.random.PRNGKey(int(time.time()) & 0x7fffffff)
+        names = PRIM_NAMES_V2 if self._v2 else PRIM_NAMES
+        n_prim = len(names)
+        if self._v2:
+            a, d, r = _collect_prims_v2(self._net, self._norm, self._cfg, key, self.prim_eps)
+            prim, done, rew = np.asarray(a), np.asarray(d), np.asarray(r)
+        else:
+            log = collect_primitive_episodes(self._net, self._cfg, self._norm, key,
+                                             n_episodes=self.prim_eps)
+            prim, done, rew = np.asarray(log.primitive), np.asarray(log.done), np.asarray(log.reward)
         T, N = prim.shape
         first_done = np.argmax(done, axis=0)
         first_done[~done.any(axis=0)] = T - 1
         active = np.arange(T)[:, None] <= first_done[None, :]
         solved = ((rew > 0) & done & active).any(axis=0)
 
-        counts = np.bincount(prim[active], minlength=13)
+        counts = np.bincount(prim[active], minlength=n_prim)
         total = max(int(counts.sum()), 1)
-        usage = [[PRIM_NAMES[i], 100.0 * counts[i] / total]
+        usage = [[names[i], 100.0 * counts[i] / total]
                  for i in np.argsort(-counts) if counts[i] > 0]
-        never = [PRIM_NAMES[i] for i in range(13) if counts[i] == 0]
+        never = [names[i] for i in range(n_prim) if counts[i] == 0]
 
         def top_str(mask):
             if mask.sum() == 0:
                 return "-"
-            c = np.bincount(prim[:, mask][active[:, mask]], minlength=13)
+            c = np.bincount(prim[:, mask][active[:, mask]], minlength=n_prim)
             tot = max(int(c.sum()), 1)
-            return ", ".join(f"{PRIM_NAMES[i]} {100 * c[i] / tot:.0f}%"
+            return ", ".join(f"{names[i]} {100 * c[i] / tot:.0f}%"
                              for i in np.argsort(-c)[:4] if c[i] > 0)
 
         div = np.array([len(np.unique(prim[active[:, j], j])) for j in range(N)])
