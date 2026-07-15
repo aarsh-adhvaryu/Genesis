@@ -17,8 +17,9 @@ from matplotlib.colors import ListedColormap  # noqa: E402
 
 from genesis.state import SearchState
 
-# index -> color: 0 empty, 1 wall, 2 goal, 3 agent, 4 trail (visited), 5 fog (unknown-to-agent)
-_CMAP = ListedColormap(["#ffffff", "#333333", "#2ca02c", "#d62728", "#aad4ff", "#c8c8c8"])
+# index -> color: 0 empty, 1 wall, 2 goal, 3 agent, 4 trail (visited), 5 fog (unknown-to-agent),
+# 6 agent-ON-goal (success — gold, so reaching the goal is visible instead of red covering green)
+_CMAP = ListedColormap(["#ffffff", "#333333", "#2ca02c", "#d62728", "#aad4ff", "#c8c8c8", "#f5b301"])
 
 
 def draw_grid(state: SearchState, ax, title: str | None = None, show_trail: bool = False,
@@ -38,8 +39,10 @@ def draw_grid(state: SearchState, ax, title: str | None = None, show_trail: bool
         visited = np.asarray(state.visit_counts) > 0
         g[(visited) & (g == 0)] = 4  # trail only over empty cells (don't hide walls/goal)
     ar, ac = (int(x) for x in np.asarray(state.agent_pos))
-    g[ar, ac] = 3  # agent drawn on top (overrides empty/goal cell underneath)
-    ax.imshow(g, cmap=_CMAP, vmin=0, vmax=5, interpolation="nearest")
+    gr, gc = (int(x) for x in np.asarray(state.goal_pos))
+    # agent drawn on top; standing ON the goal renders gold (success) instead of red-covering-green
+    g[ar, ac] = 6 if (ar, ac) == (gr, gc) else 3
+    ax.imshow(g, cmap=_CMAP, vmin=0, vmax=6, interpolation="nearest")
     ax.set_xticks([])
     ax.set_yticks([])
     if title:
@@ -57,13 +60,16 @@ def animate_states(states: list, out_path: str, *, fps: int = 6, show_trail: boo
 
     fig, ax = plt.subplots(figsize=(5, 5))
 
+    hold = 2 * fps  # repeat the final frame ~2s so the ending is visible before the loop restarts
+
     def frame(i):
+        i = min(i, len(states) - 1)
         ax.clear()
         t = f"{title + ' — ' if title else ''}step {i}/{len(states) - 1}"
         draw_grid(states[i], ax, title=t, show_trail=show_trail, show_fog=show_fog)
         return []
 
-    anim = FuncAnimation(fig, frame, frames=len(states), blit=False)
+    anim = FuncAnimation(fig, frame, frames=len(states) + hold, blit=False)
     anim.save(out_path, writer=PillowWriter(fps=fps))
     plt.close(fig)
     return out_path
@@ -97,9 +103,13 @@ def episode_gif_bytes(states: list, *, fps: int = 6, show_trail: bool = True,
         buf.seek(0)
         imgs.append(Image.open(buf).convert("RGB"))
 
+    # per-frame durations: normal speed, but HOLD the final frame ~2s so the ending (agent on the
+    # gold goal) is actually visible before the GIF loops back to the start
+    durations = [int(1000 / max(fps, 1))] * len(imgs)
+    durations[-1] = 2000
     out = io.BytesIO()
     imgs[0].save(out, format="GIF", save_all=True, append_images=imgs[1:],
-                 duration=int(1000 / max(fps, 1)), loop=0)
+                 duration=durations, loop=0)
     return out.getvalue()
 
 
