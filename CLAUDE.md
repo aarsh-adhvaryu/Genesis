@@ -251,16 +251,24 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   costs (cheap "highway" corridors vs expensive terrain) so a sloppy greedy route physically costs
   MORE ENERGY to walk ⇒ A*/Dijkstra's extra compute pays for itself ⇒ real algorithm selection.
   The data identified this as the missing ingredient; it's also the Google-Maps framing.
-- **Resume here — TOMORROW = JUST RUN (one command).** Terminal 1:
-  `GENESIS_SIZE=128 GENESIS_ENVS=32 GENESIS_UPD=600 XLA_PYTHON_CLIENT_PREALLOCATE=false python -m
-  genesis.train_v2` (resumes if it reboots; drop SIZE to 64 if it crashes often). Terminal 2:
-  `python -m genesis.watch runs/v2_128/ckpt --fog` → localhost:8000. **Watch on the dashboard:**
-  Idle% should now FALL (idle costs energy), and Plan-A*/Dijkstra should appear on comb maps (algo
-  selection). If Idle still >50% after ~300 iters → raise IDLE_FACTOR; if A*/Dijkstra still 0% →
-  lower PLAN_UNIT further or raise comb share. THEN: portfolio **BASELINES** (each algo alone, same
-  energy accounting) + **VBS oracle** (per-map best) = the "beats all options" yardstick
-  (approach-VBS = learned selection; exceed-VBS = novel procedure, only possible under fog+budget);
-  primitive-usage mining per map class = the discovery evidence. v1 stays importable for ablation.
+- [x] **Weighted terrain + REAL selection contrast (2026-07-16):** terrain was added but the run still
+  showed "same story" (greedy everywhere) for TWO structural reasons, both fixed: (1) **no decision
+  existed** — `terrain_frac` was fixed 0.35 on EVERY map, so one algo was uniformly best; roughness is
+  now sampled **per map** from `[terrain_frac_min,max]=[0,0.6]` (clean⇄rough) — that variation IS the
+  decision; (2) **A* was unaffordable at scale** — A* expands ~O(area) but saves only ~O(path) walking,
+  so per-node pricing punishes it as maps grow (128: ~900-node gap ⇒ break-even needs PLAN_UNIT<~0.07);
+  `PLAN_UNIT` 0.2→**0.05**, `terrain_cost` 4→**8**. **Measured contrast (32×32, total = plan+walk):
+  CLEAN Greedy 26.0 vs A* 26.8 (greedy wins) | ROUGH Greedy 141.5 vs A* 52.2 (A* wins 2.7×)** ⇒ the
+  controller must LOOK at terrain and DECIDE. 125 tests green.
+- **Resume here — LONG RUN (2000–5000 iters), no code edits during it.** Archive the old run, then:
+  `GENESIS_SIZE=128 GENESIS_ENVS=32 GENESIS_UPD=3000 XLA_PYTHON_CLIENT_PREALLOCATE=false python -m
+  genesis.train_v2` (starts FRESH — the cfg guard sees the terrain change; resumes after a reboot).
+  Watch: `python -m genesis.watch runs/v2_128/ckpt --fog`. **Success metric = Plan-A* share rising on
+  ROUGH maps while greedy stays on CLEAN maps** (per-map selection), not raw success%. THEN: portfolio
+  BASELINES (each algo alone, same energy accounting) + **VBS oracle** (per-map best) — approach-VBS =
+  learned selection (the headline), exceed-VBS = novel procedure. Ablation ready: `runs/v2_128_noterrain_1000`
+  (uniform costs, 66%, NO selection) is the control vs terrain-on.
+
 - **⚠️ CRASH INSTABILITY (2026-07-15): the laptop REBOOTS under GPU load** — happened repeatedly, even
   on a short 128×128 benchmark. Root cause looks like power/thermal, not code. **Work CPU-only**
   (`JAX_PLATFORMS=cpu` for tests/builds) until the hardware is stable; defer all training. Commit
