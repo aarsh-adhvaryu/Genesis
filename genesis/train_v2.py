@@ -132,9 +132,14 @@ def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, 
     states = jax.vmap(reset_v2, in_axes=(0, None))(jax.random.split(k_reset, n_envs), cfg)
 
     start = 0
-    if resume and os.path.isdir(resume_dir):        # continue a crashed/rebooted run
-        net, opt_state, norm, start, key = _load_resume(resume_dir, net, opt_state)
-        print(f"[v2] RESUMING from update {start} (of {n_updates}) — {resume_dir}", flush=True)
+    if resume and os.path.isdir(resume_dir):        # continue a crashed/rebooted run...
+        if _resume_matches(resume_dir, cfg, n_updates):
+            net, opt_state, norm, start, key = _load_resume(resume_dir, net, opt_state)
+            print(f"[v2] RESUMING from update {start} (of {n_updates}) — {resume_dir}", flush=True)
+        else:                                       # ...but NOT across a config/schedule change
+            print(f"[v2] config changed since the last checkpoint in {base} — starting FRESH "
+                  f"(the old agent would just plateau under the new dynamics). Move/delete "
+                  f"runs/{tag} to silence this.", flush=True)
 
     train_step = make_train_step(cfg, ppo_cfg, horizon, optimizer)
     evaluate = make_greedy_eval(cfg, n_eval)
@@ -169,7 +174,7 @@ def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, 
                            "lr": lr, "sec": time.perf_counter() - t0})
             # crash-resilient: latest agent (for watching) + full resume state, every eval
             save_v2_checkpoint(os.path.join(base, "ckpt"), net, norm, cfg, hidden, seed, i)
-            _save_resume(resume_dir, net, opt_state, norm, i, key)
+            _save_resume(resume_dir, net, opt_state, norm, i, key, cfg, n_updates)
     logger.close()
 
     import matplotlib
@@ -186,13 +191,34 @@ def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, 
     return net, norm, hist_upd, hist_succ
 
 
-def _save_resume(resume_dir, net, opt_state, norm, update, key):
-    """Full training state (net + optimizer + normalizer + update + PRNG) so a reboot loses <=eval."""
+def _save_resume(resume_dir, net, opt_state, norm, update, key, cfg=None, n_updates=None):
+    """Full training state (net + optimizer + normalizer + update + PRNG) so a reboot loses <=eval.
+    Also fingerprints the env cfg + schedule so a resume across a CONFIG CHANGE is detected."""
+    import dataclasses
+    import json
+
     import numpy as np
     os.makedirs(resume_dir, exist_ok=True)
     eqx.tree_serialise_leaves(os.path.join(resume_dir, "state.eqx"), (net, opt_state))
     np.savez(os.path.join(resume_dir, "aux.npz"), update=np.int32(update), key=np.asarray(key),
              mean=np.asarray(norm.mean), var=np.asarray(norm.var), count=np.asarray(norm.count))
+    if cfg is not None:
+        with open(os.path.join(resume_dir, "fingerprint.json"), "w") as f:
+            json.dump({"env_cfg": dataclasses.asdict(cfg), "n_updates": n_updates}, f, default=list)
+
+
+def _resume_matches(resume_dir, cfg, n_updates) -> bool:
+    """True iff a resume snapshot exists AND its ENV cfg matches the current run — so we never
+    silently continue an OLD agent after the dynamics changed (that plateaus). Only the env cfg
+    gates this; changing n_updates (run length) still resumes fine."""
+    import dataclasses
+    import json
+    fp = os.path.join(resume_dir, "fingerprint.json")
+    if not os.path.exists(fp):
+        return False
+    saved = json.load(open(fp)).get("env_cfg")
+    cur = json.loads(json.dumps(dataclasses.asdict(cfg), default=list))
+    return saved == cur
 
 
 def _load_resume(resume_dir, net_sk, opt_sk):
