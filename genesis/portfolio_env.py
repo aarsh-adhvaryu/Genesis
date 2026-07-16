@@ -38,8 +38,11 @@ N_PRIM_V2 = 6
 _ALGO_OF = {A_ASTAR: ASTAR, A_DIJKSTRA: DIJKSTRA, A_GREEDY: GREEDY}
 
 # --- energy economy (tunable). Planning is priced per node expanded; the budget must BIND. ---
-PLAN_UNIT = 0.2      # energy per node expanded (halved so A*/Dijkstra are affordable CHOICES, not
-                     # just greedy); Dijkstra still expands most -> still costs most.
+PLAN_UNIT = 0.05     # energy per node expanded. MUST be low enough that A* is affordable AT SCALE:
+                     # A* expands ~O(area) but only saves ~O(path) of walking, so a large map
+                     # punishes per-node pricing. At 128 the A*-vs-greedy expansion gap is ~900
+                     # nodes; break-even needs PLAN_UNIT ~< 0.07, so 0.05 lets A* win on rough maps
+                     # while greedy still wins on clean ones (where A* saves nothing but still costs).
 FOLLOW_MOVE = 1.0    # energy per Follow step, scaled by (1+visits) revisit penalty
 SENSE_COST = 5.0     # flat, like v1 P8
 FOLLOW_STEPS = 8     # cells walked per Follow call
@@ -61,10 +64,14 @@ def make_terrain(key: jax.Array, cfg: EnvConfig) -> jax.Array:
     H, W = cfg.height, cfg.width
     if not cfg.terrain_enabled:
         return jnp.ones((H, W), jnp.float32)
+    k_frac, k_field = jax.random.split(key)
+    # roughness is sampled PER MAP: some episodes are clean (greedy optimal), some are rough
+    # (A* optimal). That per-map variation IS the decision the controller must learn to make.
+    frac = jax.random.uniform(k_frac, (), minval=cfg.terrain_frac_min, maxval=cfg.terrain_frac_max)
     b = cfg.terrain_block
-    coarse = jax.random.uniform(key, (H // b + 1, W // b + 1))
+    coarse = jax.random.uniform(k_field, (H // b + 1, W // b + 1))
     upsampled = jnp.repeat(jnp.repeat(coarse, b, axis=0), b, axis=1)[:H, :W]
-    return jnp.where(upsampled < cfg.terrain_frac, jnp.float32(cfg.terrain_cost), jnp.float32(1.0))
+    return jnp.where(upsampled < frac, jnp.float32(cfg.terrain_cost), jnp.float32(1.0))
 
 
 def plan_budget(cfg: EnvConfig) -> int:

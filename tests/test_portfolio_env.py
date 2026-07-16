@@ -26,7 +26,20 @@ def test_reset_has_empty_plan_and_full_budget():
 # --------------------------------------------------------------------- weighted terrain (v2)
 TERR = EnvConfig(height=32, width=32, max_steps=128, r_goal=32.0, time_penalty=0.01, b0=200.0,
                  wall_density_max=0.05, topologies=(0,), terrain_enabled=True, terrain_cost=4.0,
-                 terrain_frac=0.35, terrain_block=8)
+                 terrain_frac_min=0.35, terrain_frac_max=0.35, terrain_block=8)  # pinned for determinism
+
+
+def test_terrain_roughness_varies_per_map():
+    """The DECISION only exists if maps differ: some clean (greedy optimal), some rough (A* optimal).
+    A single fixed roughness would make one algorithm uniformly best => nothing to select."""
+    varied = EnvConfig(height=32, width=32, max_steps=128, r_goal=32.0, time_penalty=0.01, b0=200.0,
+                       wall_density_max=0.05, topologies=(0,), terrain_enabled=True, terrain_cost=8.0,
+                       terrain_frac_min=0.0, terrain_frac_max=0.6, terrain_block=8)
+    reset = jax.jit(V2.reset_v2, static_argnums=1)
+    fracs = [float((np.asarray(reset(jax.random.PRNGKey(i), varied).terrain) > 1.0).mean())
+             for i in range(12)]
+    assert max(fracs) - min(fracs) > 0.15, f"roughness barely varies across maps: {fracs}"
+    assert min(fracs) < 0.2 and max(fracs) > 0.3   # both near-clean and rough maps occur
 
 
 def test_terrain_off_is_uniform_and_on_has_rough_patches():
@@ -111,7 +124,7 @@ def test_follow_masked_without_a_plan():
 
 
 def test_low_budget_masks_planning():
-    s = _reset().replace(energy=jnp.float32(0.1))               # below PLAN_UNIT
+    s = _reset().replace(energy=jnp.float32(V2.PLAN_UNIT * 0.5))  # can't afford even one expansion
     m = np.asarray(V2.action_mask_v2(s, OPEN))
     assert m[V2.A_IDLE] and not m[V2.A_ASTAR] and not m[V2.A_DIJKSTRA]
 

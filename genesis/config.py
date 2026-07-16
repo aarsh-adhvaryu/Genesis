@@ -61,9 +61,13 @@ class EnvConfig:
     # With uniform costs any route is as cheap as any other, so the cheapest planner (greedy) always
     # wins and the portfolio can't differentiate. Rough patches make a sloppy route physically
     # expensive to walk, so A*/Dijkstra's extra compute pays for itself -> real algorithm selection.
+    # terrain_frac is sampled PER MAP from [min,max] — this is what creates the DECISION: on a clean
+    # map A* saves nothing and greedy wins; on a rough map A*'s detours save far more than they cost.
+    # A single fixed fraction would make one algorithm uniformly best => no selection to learn.
     terrain_enabled: bool = False   # opt-in; False => all cells cost 1.0 (v2 pre-terrain behaviour)
-    terrain_cost: float = 4.0       # walk-cost multiplier of a ROUGH cell (>=1; 1.0 = no effect)
-    terrain_frac: float = 0.35      # fraction of the map that is rough
+    terrain_cost: float = 8.0       # walk-cost multiplier of a ROUGH cell (>=1; 1.0 = no effect)
+    terrain_frac_min: float = 0.0   # per-map rough fraction range: 0 = clean map (greedy optimal)...
+    terrain_frac_max: float = 0.6   # ...0.6 = very rough (A* optimal). Sampled per episode.
     terrain_block: int = 8          # rough patches are ~block x block (contiguous, so detours matter)
 
     # --- Fog of war (Phase A.2): partial observability + P8 Sensor Burst ---
@@ -126,7 +130,7 @@ class EnvConfig:
         # Weighted terrain (v2). Cost >= 1 keeps the Manhattan heuristic admissible (it assumes the
         # cheapest possible step), so A* stays optimal — the property that makes it beat greedy.
         assert self.terrain_cost >= 1.0, "terrain_cost must be >= 1 (else Manhattan h is inadmissible)"
-        assert 0.0 <= self.terrain_frac <= 1.0, "bad terrain_frac"
+        assert 0.0 <= self.terrain_frac_min <= self.terrain_frac_max <= 1.0, "bad terrain_frac range"
         assert self.terrain_block >= 1, "terrain_block must be >= 1"
 
         # Reward-scaling invariant (roadmap section 6): the goal reward must dwarf the worst

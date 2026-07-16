@@ -280,7 +280,8 @@ def main():
     cfg = EnvConfig(height=size, width=size, max_steps=4 * size, r_goal=float(size), time_penalty=0.01,
                     shaping_coef=0.05, wall_density_max=0.15, fog_enabled=True, b0=float(6 * size),
                     topologies=(0, 1, 2, 3), floodfill_iters=4 * (size + size),
-                    terrain_enabled=True, terrain_cost=4.0, terrain_frac=0.35, terrain_block=8)
+                    terrain_enabled=True, terrain_cost=8.0, terrain_frac_min=0.0,
+                    terrain_frac_max=0.6, terrain_block=8)
     train_v2(cfg, n_envs=n_envs, n_updates=n_upd, tag=f"v2_{size}")
 
 
