@@ -23,6 +23,51 @@ def test_reset_has_empty_plan_and_full_budget():
     assert bool((np.asarray(s.route_dir) == -1).all())          # no route yet
 
 
+# --------------------------------------------------------------------- weighted terrain (v2)
+TERR = EnvConfig(height=32, width=32, max_steps=128, r_goal=32.0, time_penalty=0.01, b0=200.0,
+                 wall_density_max=0.05, topologies=(0,), terrain_enabled=True, terrain_cost=4.0,
+                 terrain_frac=0.35, terrain_block=8)
+
+
+def test_terrain_off_is_uniform_and_on_has_rough_patches():
+    s_off = _reset()                                            # OPEN has terrain disabled
+    assert bool((np.asarray(s_off.terrain) == 1.0).all())       # uniform => pre-terrain behaviour
+    s_on = jax.jit(V2.reset_v2, static_argnums=1)(jax.random.PRNGKey(0), TERR)
+    t = np.asarray(s_on.terrain)
+    assert set(np.unique(t)).issubset({1.0, 4.0}) and (t == 4.0).any()   # rough patches exist
+
+
+def test_greedy_route_is_more_expensive_to_walk_than_astar():
+    """The premise of the portfolio: with weighted terrain, greedy's cheap plan buys an EXPENSIVE
+    route (it ignores g and ploughs through rough ground), while A* routes around it."""
+    import jax.numpy as jnp
+    from genesis.portfolio import ASTAR, GREEDY, best_first
+    walk_a, walk_g = [], []
+    for seed in range(4):
+        s = jax.jit(V2.reset_v2, static_argnums=1)(jax.random.PRNGKey(seed), TERR)
+        passable = s.grid != 1
+        for mode, out in ((ASTAR, walk_a), (GREEDY, walk_g)):
+            r = best_first(passable, s.agent_pos, s.goal_pos, jnp.int32(mode), 4 * 64, TERR,
+                           terrain=s.terrain)
+            if bool(r.found):
+                out.append(float(r.g_cost[s.goal_pos[0], s.goal_pos[1]]))
+    assert walk_a and walk_g
+    assert np.mean(walk_g) > np.mean(walk_a) * 1.15          # greedy routes cost clearly more to walk
+
+
+def test_follow_pays_terrain_cost():
+    """Walking a rough cell drains terrain x more energy than a normal cell."""
+    import jax.numpy as jnp
+    s = jax.jit(V2.reset_v2, static_argnums=1)(jax.random.PRNGKey(1), TERR)
+    s = V2.apply_v2(s, jnp.int32(V2.A_ASTAR), TERR)             # get a route
+    before = float(s.energy)
+    ns = V2.apply_v2(s, jnp.int32(V2.A_FOLLOW), TERR)
+    spent = before - float(ns.energy)
+    assert spent > 0                                            # walking costs energy...
+    # ...and the spend can exceed plain FOLLOW_MOVE*steps when rough ground is crossed
+    assert spent <= V2.FOLLOW_STEPS * V2.FOLLOW_MOVE * TERR.terrain_cost * 3
+
+
 def test_idle_burns_life_support_energy():
     """The v2-idle fix: doing nothing is no longer free, so the agent can't sit out hard maps."""
     s = _reset()

@@ -234,6 +234,23 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   maps); (b) **`PLAN_UNIT` 0.4→0.2** so A*/Dijkstra are affordable choices; (c) **training topologies
   = (0,1,2,3)** incl. **comb** (trap family where greedy's heuristic misleads, Dijkstra wins) → a
   REASON to select. 42 v2 tests green + full-command CPU smoke.
+- [x] **1000-iter v2 run (128×128 fog, topologies 0-3) — BIG RESULT (2026-07-16):** success **0→66%**
+  (still climbing at 1000; 100% random / 72% rooms / 66% comb / 50% maze), entropy 1.70→0.76.
+  **(a) IDLE ELIMINATED — 0.0% on EVERY map class** (the idle-energy fix worked; the earlier
+  "backfired, 83% idle" reading at update 210 was PREMATURE — it needed the full LR schedule).
+  **(b) Plan→Follow composition solid** (Follow 41-69%, Plan-Greedy 18-31%). **(c) ADAPTIVE SENSING
+  EMERGED = real context-dependent resource-rational behaviour:** Sense **0.6% on open random** vs
+  **38.8% rooms / 25.7% maze** — it learned "don't pay for info on open maps; buy info when fog hides
+  structure". Not programmed. This is thesis evidence on the INFORMATION axis.
+  **(d) HONEST NEGATIVE — no algorithm selection:** A*/Dijkstra ~0-2.8%, greedy dominates everywhere.
+  **DIAGNOSIS (structural, not a training failure):** all cells cost the same to walk and Follow
+  re-plans on wall-surprise, so you only need *a* route, not a *good* one ⇒ A*/Dijkstra's extra
+  expansions buy optimality the agent has no use for ⇒ cheap greedy is the CORRECT rational choice.
+  The portfolio can't differentiate because the maps give it nothing to differentiate on.
+- **DECISION (user, 2026-07-16): add WEIGHTED TERRAIN (the banked Option B)** — non-uniform traversal
+  costs (cheap "highway" corridors vs expensive terrain) so a sloppy greedy route physically costs
+  MORE ENERGY to walk ⇒ A*/Dijkstra's extra compute pays for itself ⇒ real algorithm selection.
+  The data identified this as the missing ingredient; it's also the Google-Maps framing.
 - **Resume here — TOMORROW = JUST RUN (one command).** Terminal 1:
   `GENESIS_SIZE=128 GENESIS_ENVS=32 GENESIS_UPD=600 XLA_PYTHON_CLIENT_PREALLOCATE=false python -m
   genesis.train_v2` (resumes if it reboots; drop SIZE to 64 if it crashes often). Terminal 2:

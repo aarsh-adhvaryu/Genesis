@@ -57,6 +57,15 @@ class EnvConfig:
     # generous multiple of the perimeter, e.g. 4*(H+W). Capping only shrinks R* (still solvable).
     floodfill_iters: int = 0
 
+    # --- Weighted terrain (GENESIS v2): non-uniform traversal cost, so ROUTE QUALITY matters.
+    # With uniform costs any route is as cheap as any other, so the cheapest planner (greedy) always
+    # wins and the portfolio can't differentiate. Rough patches make a sloppy route physically
+    # expensive to walk, so A*/Dijkstra's extra compute pays for itself -> real algorithm selection.
+    terrain_enabled: bool = False   # opt-in; False => all cells cost 1.0 (v2 pre-terrain behaviour)
+    terrain_cost: float = 4.0       # walk-cost multiplier of a ROUGH cell (>=1; 1.0 = no effect)
+    terrain_frac: float = 0.35      # fraction of the map that is rough
+    terrain_block: int = 8          # rough patches are ~block x block (contiguous, so detours matter)
+
     # --- Fog of war (Phase A.2): partial observability + P8 Sensor Burst ---
     # OFF by default => `known` is all-True, obs is fully observable, and the existing slice/tests
     # are unchanged. Turn ON for the fog experiments. Reveal discs are Chebyshev (square), no
@@ -113,6 +122,12 @@ class EnvConfig:
         # Fog knobs (Phase A.2). occ_crop must be odd (centered on the agent); radii non-negative.
         assert self.occ_crop % 2 == 1, "occ_crop must be odd (centered on the agent)"
         assert self.sensor_radius >= 0 and self.burst_radius >= self.sensor_radius, "bad fog radii"
+
+        # Weighted terrain (v2). Cost >= 1 keeps the Manhattan heuristic admissible (it assumes the
+        # cheapest possible step), so A* stays optimal — the property that makes it beat greedy.
+        assert self.terrain_cost >= 1.0, "terrain_cost must be >= 1 (else Manhattan h is inadmissible)"
+        assert 0.0 <= self.terrain_frac <= 1.0, "bad terrain_frac"
+        assert self.terrain_block >= 1, "terrain_block must be >= 1"
 
         # Reward-scaling invariant (roadmap section 6): the goal reward must dwarf the worst
         # possible accumulated cost, or the agent could profit by failing on purpose.

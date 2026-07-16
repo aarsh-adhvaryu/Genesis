@@ -275,9 +275,12 @@ def main():
     # here max_steps*tp = 4*size*0.01 = 0.04*size, so r_goal=size gives ratio 25.
     # topologies include comb (3): a trap family where greedy's heuristic misleads and Dijkstra wins,
     # so the controller has a REASON to select among algorithms (not just always pick cheap greedy).
+    # weighted terrain ON: rough patches cost terrain_cost x to WALK, so a sloppy greedy route is
+    # physically expensive and A*/Dijkstra's extra compute pays for itself -> algorithm selection.
     cfg = EnvConfig(height=size, width=size, max_steps=4 * size, r_goal=float(size), time_penalty=0.01,
                     shaping_coef=0.05, wall_density_max=0.15, fog_enabled=True, b0=float(6 * size),
-                    topologies=(0, 1, 2, 3), floodfill_iters=4 * (size + size))
+                    topologies=(0, 1, 2, 3), floodfill_iters=4 * (size + size),
+                    terrain_enabled=True, terrain_cost=4.0, terrain_frac=0.35, terrain_block=8)
     train_v2(cfg, n_envs=n_envs, n_updates=n_upd, tag=f"v2_{size}")
 
 

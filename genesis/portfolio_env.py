@@ -51,6 +51,22 @@ def _idle_cost(cfg: EnvConfig) -> float:
     return IDLE_FACTOR * cfg.b0 / cfg.max_steps
 
 
+def make_terrain(key: jax.Array, cfg: EnvConfig) -> jax.Array:
+    """(H,W) f32 per-cell walk-cost multiplier: 1.0 normal ("highway"), `terrain_cost` on rough patches.
+
+    Patches are ~`terrain_block` square (a coarse random field upsampled), NOT per-cell salt-and-pepper,
+    so avoiding rough ground requires a real detour — which is what gives A*/Dijkstra something to buy.
+    Returns all-ones when terrain is disabled (pre-terrain v2 behaviour).
+    """
+    H, W = cfg.height, cfg.width
+    if not cfg.terrain_enabled:
+        return jnp.ones((H, W), jnp.float32)
+    b = cfg.terrain_block
+    coarse = jax.random.uniform(key, (H // b + 1, W // b + 1))
+    upsampled = jnp.repeat(jnp.repeat(coarse, b, axis=0), b, axis=1)[:H, :W]
+    return jnp.where(upsampled < cfg.terrain_frac, jnp.float32(cfg.terrain_cost), jnp.float32(1.0))
+
+
 def plan_budget(cfg: EnvConfig) -> int:
     """Static per-Plan expansion cap: generous vs the perimeter but << full H*W at large scale, so
     at 128 the budget can't afford a full optimal search on every map."""
@@ -63,6 +79,7 @@ class PortfolioState:
     agent_pos: chex.Array    # (2,) int32
     goal_pos: chex.Array     # (2,) int32
     visit_counts: chex.Array  # (H,W) int32
+    terrain: chex.Array      # (H,W) f32  per-cell walk-cost multiplier (1.0 = highway, >1 = rough)
     energy: chex.Array       # () f32  remaining budget
     known: chex.Array        # (H,W) bool  fog-sensed cells
     route_dir: chex.Array    # (H,W) int32  forward step along the last plan (-1 = off-route)
@@ -74,11 +91,14 @@ class PortfolioState:
 
 
 def reset_v2(key: jax.Array, cfg: EnvConfig) -> PortfolioState:
-    """Build a v2 state by reusing the v1 generator for walls + solvable placement + fog."""
-    s = generate(key, cfg)
+    """Build a v2 state by reusing the v1 generator for walls + solvable placement + fog, then lay a
+    weighted-terrain field over it (v1/SearchState is untouched — terrain lives only in v2)."""
+    k_map, k_terrain = jax.random.split(key)
+    s = generate(k_map, cfg)
     H, W = cfg.height, cfg.width
     return PortfolioState(
         grid=s.grid, agent_pos=s.agent_pos, goal_pos=s.goal_pos, visit_counts=s.visit_counts,
+        terrain=make_terrain(k_terrain, cfg),
         energy=jnp.float32(cfg.b0), known=s.known,
         route_dir=-jnp.ones((H, W), jnp.int32), plan_found=jnp.bool_(False), last_algo=jnp.int32(-1),
         step_count=jnp.int32(0), done=jnp.bool_(False), key=s.key,
@@ -90,10 +110,16 @@ def _passable_known(state: PortfolioState) -> jax.Array:
     return ~(state.known & (state.grid == WALL))
 
 
+def _known_terrain(state: PortfolioState) -> jax.Array:
+    """Terrain the planner can see: true cost where sensed, optimistically CHEAP (1.0) where unknown
+    — the same freespace optimism as the walls (discover the real cost on arrival)."""
+    return jnp.where(state.known, state.terrain, jnp.float32(1.0))
+
+
 def _do_plan(state: PortfolioState, algo_mode: int, cfg: EnvConfig) -> PortfolioState:
     """Run one budget-capped search; store the route; charge energy = n_expanded * PLAN_UNIT."""
     res = best_first(_passable_known(state), state.agent_pos, state.goal_pos,
-                     jnp.int32(algo_mode), plan_budget(cfg), cfg)
+                     jnp.int32(algo_mode), plan_budget(cfg), cfg, terrain=_known_terrain(state))
     cost = res.n_expanded.astype(jnp.float32) * PLAN_UNIT
     return state.replace(route_dir=res.route_dir, plan_found=res.found,
                          last_algo=jnp.int32(algo_mode), energy=state.energy - cost)
@@ -116,7 +142,10 @@ def _do_follow(state: PortfolioState, cfg: EnvConfig) -> PortfolioState:
         move = alive & (~blocked)
         new_pos = jnp.where(move, nxt, pos)
         v = visits[new_pos[0], new_pos[1]].astype(jnp.float32)
-        energy = energy - jnp.where(move, FOLLOW_MOVE * (1.0 + v), 0.0)
+        # walking a ROUGH cell costs terrain× more -> a sloppy greedy route is physically expensive,
+        # which is exactly what makes A*/Dijkstra's extra planning compute worth buying.
+        terr = state.terrain[new_pos[0], new_pos[1]]
+        energy = energy - jnp.where(move, FOLLOW_MOVE * terr * (1.0 + v), 0.0)
         visits = visits.at[new_pos[0], new_pos[1]].add(jnp.where(move, 1, 0))
         known = reveal_disc(known, new_pos, cfg.sensor_radius, cfg) if cfg.fog_enabled else known
         return (new_pos, energy, known, visits, alive & (~blocked), surprised | surprise), None
@@ -180,8 +209,8 @@ def step_v2(state: PortfolioState, action: jax.Array, cfg: EnvConfig):
 def obs_size_v2(cfg: EnvConfig) -> int:
     M = cfg.occ_crop
     # pos(2)+rel_goal(2)+budget(1)+frac_known(1)+plan_found(1)+last_algo one-hot(3)
-    # +on_route(1)+route_dir one-hot(4)+goal_known(1)+occ crop(M*M)
-    return 2 + 2 + 1 + 1 + 1 + 3 + 1 + 4 + 1 + M * M
+    # +on_route(1)+route_dir one-hot(4)+goal_known(1)+occ crop(M*M)+terrain crop(M*M)
+    return 2 + 2 + 1 + 1 + 1 + 3 + 1 + 4 + 1 + 2 * M * M
 
 
 def obs_v2(state: PortfolioState, cfg: EnvConfig) -> jax.Array:
@@ -204,5 +233,10 @@ def obs_v2(state: PortfolioState, cfg: EnvConfig) -> jax.Array:
     goal_known = jnp.array([state.known[gr, gc].astype(jnp.float32)])
     occ_full = jnp.where(state.known, (state.grid == WALL).astype(jnp.float32), -1.0)
     occ = lax.dynamic_slice(jnp.pad(occ_full, rr, constant_values=1.0), (ar, ac), (M, M))
+    # local TERRAIN cost, normalised to [0,1] (unknown -> -1): the agent must see where the ground is
+    # expensive to decide whether a careful (A*) route is worth paying for.
+    scale_t = max(float(cfg.terrain_cost), 1.0)
+    terr_full = jnp.where(state.known, state.terrain / scale_t, -1.0)
+    terr = lax.dynamic_slice(jnp.pad(terr_full, rr, constant_values=1.0), (ar, ac), (M, M))
     return jnp.concatenate([pos, rel_goal, budget, frac_known, plan_found, algo_oh, on_route,
-                            rd_oh, goal_known, occ.reshape(-1)])
+                            rd_oh, goal_known, occ.reshape(-1), terr.reshape(-1)])

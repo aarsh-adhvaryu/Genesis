@@ -60,15 +60,22 @@ def _priority(g: jax.Array, h: jax.Array, mode: int) -> jax.Array:
 
 
 def best_first(passable: jax.Array, start: jax.Array, goal: jax.Array, mode, budget: int,
-               cfg: EnvConfig) -> PlanResult:
+               cfg: EnvConfig, terrain: jax.Array | None = None) -> PlanResult:
     """Run <=`budget` expansions of best-first search from `start` toward `goal` over `passable`.
 
     `mode` (ASTAR/DIJKSTRA/GREEDY, may be a traced scalar) picks the priority key. Returns a
     PlanResult with the cost field, parent field, a forward route field, and whether the goal was
     reached. `budget` is a static Python int (the scan length).
+
+    `terrain` (H,W, >=1) is the per-cell ENTRY cost; None => uniform 1.0. With weighted terrain the
+    algorithms separate: Dijkstra/A* minimise true walk cost (g accumulates terrain) and route AROUND
+    rough patches, while Greedy (f=h) ignores g entirely and drives straight through them — a cheap
+    plan that is expensive to WALK. Manhattan h stays admissible because terrain >= 1.
     """
     H, W = cfg.height, cfg.width
     h = _manhattan(goal, cfg)
+    if terrain is None:
+        terrain = jnp.ones((H, W), jnp.float32)
     lo = jnp.array([0, 0]); hi = jnp.array([H - 1, W - 1])
 
     g0 = jnp.full((H, W), _INF).at[start[0], start[1]].set(0.0)
@@ -91,7 +98,7 @@ def best_first(passable: jax.Array, start: jax.Array, goal: jax.Array, mode, bud
         nbrs = jnp.clip(jnp.array([cr, cc]) + DELTAS, lo, hi)          # (4,2)
         nr, nc = nbrs[:, 0], nbrs[:, 1]
         relaxable = passable[nr, nc] & (~closed[nr, nc])
-        tentative = g[cr, cc] + 1.0
+        tentative = g[cr, cc] + terrain[nr, nc]          # cost to ENTER the neighbour (terrain-weighted)
         better = relaxable & (tentative < g[nr, nc])
         apply = do & better                                           # (4,)
 
