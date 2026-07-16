@@ -218,15 +218,32 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   dir-head width 1, unused) + `save/load_v2_checkpoint`. Runs end-to-end on CPU (reward↑, entropy↓,
   ckpt round-trips). 19 v2 tests green (10 kernel + 9 env). **Run:**
   `GENESIS_SIZE=128 GENESIS_ENVS=32 python -m genesis.train_v2` (once hardware stable).
-- **Resume here (GENESIS v2 — remaining) — NEXT:** (1) **train it** at 128 on GPU and watch the curve;
-  retune `PLAN_UNIT`/`b0`/`FOLLOW_STEPS`/`shaping_coef` so the budget BINDS (full Dijkstra not always
-  affordable) and success climbs; (2) **portfolio BASELINES** (each algo alone under identical energy
-  accounting) + **VBS oracle** (per-map best single algo) — the "beats all options" yardstick:
-  approach-VBS = learned selection (guaranteed result), exceed-VBS = a genuinely novel procedure
-  (upside), only possible under fog+budget; (3) **v2 dashboard/visualiser** (current watch.py is v1;
-  add a v2 rollout so the maze + which-algorithm-when is watchable); (4) primitive-usage mining
-  (which algo per map class) = the "did it discover an algorithm" evidence. Optionally add Plan-RRT /
-  Explore. v1 stays intact + importable for ablation.
+- [x] **v2 GPU-validated + crash-safe + v2 dashboard (2026-07-15):** GPU works (graduated test:
+  tiny kernel→env→train_step→full run all survived; crashes are INTERMITTENT power/thermal, not a
+  hard fault). train_v2 now **resumes** (net+opt+norm+update+PRNG saved every eval → re-run same
+  command to continue) and **logs `metrics.jsonl`** (success, entropy, KL, annealed **lr**). watch.py
+  is now **v2-aware** (loads v2 ckpt, renders Plan/Follow episodes + 6-primitive usage panel; shows
+  lr/entropy). `python -m genesis.watch runs/v2_128/ckpt --fog`.
+- [x] **First 128×128 run (400 iters) — analyzed:** converged ~42% (flat 200–400, entropy 0.83).
+  **Plan→Follow composition WORKS** (SOLVED eps = 70% Follow + 30% Plan-Greedy — the v1 collapse is
+  fixed). BUT two gaps: (a) **idle paralysis** — 70% Idle overall, FAILED eps = 73% Idle + 25% Sense
+  (the "let it learn" bet ran 400 iters and idle did NOT self-correct); (b) **no algorithm selection**
+  — only cheap Plan-Greedy ever used (A* 0.2%, Dijkstra 0%).
+- [x] **Fixes applied (2026-07-15) — retrain from scratch:** (a) **Idle costs energy** =
+  `IDLE_FACTOR(2.0)*b0/max_steps` (pure idling exhausts budget in ~max_steps/2 → can't sit out hard
+  maps); (b) **`PLAN_UNIT` 0.4→0.2** so A*/Dijkstra are affordable choices; (c) **training topologies
+  = (0,1,2,3)** incl. **comb** (trap family where greedy's heuristic misleads, Dijkstra wins) → a
+  REASON to select. 42 v2 tests green + full-command CPU smoke.
+- **Resume here — TOMORROW = JUST RUN (one command).** Terminal 1:
+  `GENESIS_SIZE=128 GENESIS_ENVS=32 GENESIS_UPD=600 XLA_PYTHON_CLIENT_PREALLOCATE=false python -m
+  genesis.train_v2` (resumes if it reboots; drop SIZE to 64 if it crashes often). Terminal 2:
+  `python -m genesis.watch runs/v2_128/ckpt --fog` → localhost:8000. **Watch on the dashboard:**
+  Idle% should now FALL (idle costs energy), and Plan-A*/Dijkstra should appear on comb maps (algo
+  selection). If Idle still >50% after ~300 iters → raise IDLE_FACTOR; if A*/Dijkstra still 0% →
+  lower PLAN_UNIT further or raise comb share. THEN: portfolio **BASELINES** (each algo alone, same
+  energy accounting) + **VBS oracle** (per-map best) = the "beats all options" yardstick
+  (approach-VBS = learned selection; exceed-VBS = novel procedure, only possible under fog+budget);
+  primitive-usage mining per map class = the discovery evidence. v1 stays importable for ablation.
 - **⚠️ CRASH INSTABILITY (2026-07-15): the laptop REBOOTS under GPU load** — happened repeatedly, even
   on a short 128×128 benchmark. Root cause looks like power/thermal, not code. **Work CPU-only**
   (`JAX_PLATFORMS=cpu` for tests/builds) until the hardware is stable; defer all training. Commit
