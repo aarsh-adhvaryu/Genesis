@@ -117,7 +117,11 @@ def make_greedy_eval(cfg, n_eval):
 
 
 def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, eval_every=10,
-             n_eval=256, hidden=128, tag="v2", seed=0, resume=True):
+             n_eval=256, hidden=128, tag="v2", seed=0, resume=True, warm_start=None):
+    """`warm_start`: path to a checkpoint whose WEIGHTS + normalizer are carried into this run
+    (fresh optimizer + fresh LR schedule, update counter restarts). Use it to change the ENVIRONMENT
+    (e.g. turn fog off) without throwing away what the agent already learned — unlike `resume`,
+    which continues the same run and refuses to cross a config change."""
     os.makedirs(RUNS_DIR, exist_ok=True)
     base = os.path.join(RUNS_DIR, tag)
     os.makedirs(base, exist_ok=True)
@@ -132,6 +136,20 @@ def train_v2(cfg, ppo_cfg=PPOConfig(), *, n_envs=64, horizon=32, n_updates=300, 
     states = jax.vmap(reset_v2, in_axes=(0, None))(jax.random.split(k_reset, n_envs), cfg)
 
     start = 0
+    # WARM-START: carry learned weights + obs-normalizer across an ENV change (fog on -> off, etc).
+    # Optimizer/LR/update-counter start fresh so the agent can adapt, but it keeps everything it
+    # learned (plan->follow composition, not idling) instead of relearning from scratch.
+    if warm_start and not (resume and os.path.isdir(resume_dir)
+                           and _resume_matches(resume_dir, cfg, n_updates)):
+        w_net, w_norm, w_meta, _ = load_v2_checkpoint(warm_start)
+        if w_meta["obs_dim"] != obs_size_v2(cfg):
+            raise ValueError(f"warm-start obs_dim {w_meta['obs_dim']} != current {obs_size_v2(cfg)} "
+                             "— the observation changed, weights are not transferable")
+        net, norm = w_net, w_norm
+        opt_state = optimizer.init(eqx.filter(net, eqx.is_array))   # fresh optimizer for the new env
+        print(f"[v2] WARM-START from {warm_start} (update {w_meta['update']}): weights + normalizer "
+              f"kept, fresh optimizer/LR — adapting, not relearning.", flush=True)
+
     if resume and os.path.isdir(resume_dir):        # continue a crashed/rebooted run...
         if _resume_matches(resume_dir, cfg, n_updates):
             net, opt_state, norm, start, key = _load_resume(resume_dir, net, opt_state)
@@ -270,6 +288,12 @@ def main():
     size = int(os.environ.get("GENESIS_SIZE", 32))
     n_envs = int(os.environ.get("GENESIS_ENVS", 64))
     n_upd = int(os.environ.get("GENESIS_UPD", 300))
+    # GENESIS_FOG=0 turns fog OFF: with full visibility the planner sees the real terrain, so A*'s
+    # better route is finally worth its expansions (fog made every plan look flat => greedy dominated).
+    fog = os.environ.get("GENESIS_FOG", "1") != "0"
+    # GENESIS_WARM=<ckpt> carries a trained agent into the new env (weights kept, fresh optimizer).
+    warm = os.environ.get("GENESIS_WARM") or None
+    tag = os.environ.get("GENESIS_TAG") or f"v2_{size}{'' if fog else '_nofog'}"
     # budget must BIND: b0 tuned so full Dijkstra isn't always affordable at this scale.
     # r_goal scales with size to keep the reward-scaling invariant (R_goal/(max_steps*tp) in [10,50]):
     # here max_steps*tp = 4*size*0.01 = 0.04*size, so r_goal=size gives ratio 25.
@@ -278,11 +302,11 @@ def main():
     # weighted terrain ON: rough patches cost terrain_cost x to WALK, so a sloppy greedy route is
     # physically expensive and A*/Dijkstra's extra compute pays for itself -> algorithm selection.
     cfg = EnvConfig(height=size, width=size, max_steps=4 * size, r_goal=float(size), time_penalty=0.01,
-                    shaping_coef=0.05, wall_density_max=0.15, fog_enabled=True, b0=float(6 * size),
+                    shaping_coef=0.05, wall_density_max=0.15, fog_enabled=fog, b0=float(6 * size),
                     topologies=(0, 1, 2, 3), floodfill_iters=4 * (size + size),
                     terrain_enabled=True, terrain_cost=8.0, terrain_frac_min=0.0,
                     terrain_frac_max=0.6, terrain_block=8)
-    train_v2(cfg, n_envs=n_envs, n_updates=n_upd, tag=f"v2_{size}")
+    train_v2(cfg, n_envs=n_envs, n_updates=n_upd, tag=tag, warm_start=warm)
 
 
 if __name__ == "__main__":
