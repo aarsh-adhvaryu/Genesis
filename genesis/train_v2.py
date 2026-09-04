@@ -284,29 +284,39 @@ def load_v2_checkpoint(ckpt_dir):
     return net, norm, meta, cfg
 
 
+def make_env_config(size: int = 32, *, fog: bool = True, **overrides) -> EnvConfig:
+    """THE v2 training world. Single source of truth: the experiment harness
+    (genesis.experiments) imports this, so a headroom/baseline measurement can never
+    silently drift from the config the agent was actually trained in.
+
+    budget must BIND: b0 tuned so full Dijkstra isn't always affordable at this scale.
+    r_goal scales with size to keep the reward-scaling invariant (R_goal/(max_steps*tp) in [10,50]):
+    here max_steps*tp = 4*size*0.01 = 0.04*size, so r_goal=size gives ratio 25.
+    topologies include comb (3): a trap family where greedy's heuristic misleads.
+    weighted terrain ON: rough patches cost terrain_cost x to WALK, so a sloppy route is
+    physically expensive -- the mechanism that is SUPPOSED to make careful search pay off.
+    """
+    base = dict(height=size, width=size, max_steps=4 * size, r_goal=float(size), time_penalty=0.01,
+                shaping_coef=0.05, wall_density_max=0.15, fog_enabled=fog, b0=float(6 * size),
+                topologies=(0, 1, 2, 3), floodfill_iters=4 * (size + size),
+                terrain_enabled=True, terrain_cost=8.0, terrain_frac_min=0.0,
+                terrain_frac_max=0.6, terrain_block=8)
+    base.update(overrides)
+    return EnvConfig(**base)
+
+
 def main():
     size = int(os.environ.get("GENESIS_SIZE", 32))
     n_envs = int(os.environ.get("GENESIS_ENVS", 64))
     n_upd = int(os.environ.get("GENESIS_UPD", 300))
-    # GENESIS_FOG=0 turns fog OFF: with full visibility the planner sees the real terrain, so A*'s
-    # better route is finally worth its expansions (fog made every plan look flat => greedy dominated).
+    # GENESIS_FOG=0 turns fog OFF. NOTE (2026-08-18 audit): fog OFF removes the information
+    # asymmetry and measurably destroys adaptive sensing + re-planning -- see
+    # docs/Audit_and_Tier1_Plan_2026-08.md. Default stays ON.
     fog = os.environ.get("GENESIS_FOG", "1") != "0"
     # GENESIS_WARM=<ckpt> carries a trained agent into the new env (weights kept, fresh optimizer).
     warm = os.environ.get("GENESIS_WARM") or None
     tag = os.environ.get("GENESIS_TAG") or f"v2_{size}{'' if fog else '_nofog'}"
-    # budget must BIND: b0 tuned so full Dijkstra isn't always affordable at this scale.
-    # r_goal scales with size to keep the reward-scaling invariant (R_goal/(max_steps*tp) in [10,50]):
-    # here max_steps*tp = 4*size*0.01 = 0.04*size, so r_goal=size gives ratio 25.
-    # topologies include comb (3): a trap family where greedy's heuristic misleads and Dijkstra wins,
-    # so the controller has a REASON to select among algorithms (not just always pick cheap greedy).
-    # weighted terrain ON: rough patches cost terrain_cost x to WALK, so a sloppy greedy route is
-    # physically expensive and A*/Dijkstra's extra compute pays for itself -> algorithm selection.
-    cfg = EnvConfig(height=size, width=size, max_steps=4 * size, r_goal=float(size), time_penalty=0.01,
-                    shaping_coef=0.05, wall_density_max=0.15, fog_enabled=fog, b0=float(6 * size),
-                    topologies=(0, 1, 2, 3), floodfill_iters=4 * (size + size),
-                    terrain_enabled=True, terrain_cost=8.0, terrain_frac_min=0.0,
-                    terrain_frac_max=0.6, terrain_block=8)
-    train_v2(cfg, n_envs=n_envs, n_updates=n_upd, tag=tag, warm_start=warm)
+    train_v2(make_env_config(size, fog=fog), n_envs=n_envs, n_updates=n_upd, tag=tag, warm_start=warm)
 
 
 if __name__ == "__main__":
