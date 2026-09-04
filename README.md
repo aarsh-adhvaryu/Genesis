@@ -27,26 +27,35 @@ is the whole experiment.
 > is preserved in the codebase and history but was superseded — see `CLAUDE.md` for the full arc and
 > the reasons for the redesign.
 
-## Key finding (honest, in progress)
+## Key finding (honest, and it is a negative)
 
-The central result is **mechanistic and conditional**, and it's the interesting part:
+The central bet — that a controller under a compute+physical budget learns **which search algorithm
+to deploy per map** — was measured on 2026-08-18 and **does not hold**. The interesting part is that
+we can now say precisely why:
 
-- **Under fog, algorithm selection is impossible — and the agent is right not to try.** The planner
-  sees terrain only where it has sensed; everywhere else it assumes flat, cost-1 ground. So a plan
-  over a mostly-unknown map is a plan over a *flat world*, where A\* and greedy return nearly the same
-  route and A\* merely pays 2–3× the expansions. A 6000-iteration agent reached **76% success** but
-  used **Plan-A\* just 0.3%** of the time, with **zero correlation** between map roughness and A\* usage.
-  It correctly converged to the cheapest planner.
-- **With full visibility, selection becomes learnable.** Measured at 128×128 (total energy = plan +
-  walk): on clean maps A\* wins (116 vs greedy's 179 — it finds real routes around walls); on very
-  rough maps optimal search blows the compute budget and greedy wins. A warm-started fog-off agent
-  immediately shifts to using **A\* *more* than greedy** — the first genuine selection signal.
+- **The agent does not select, and it is right not to.** On the fog-off run the pre-registered test
+  `|corr(map roughness, Plan-A* usage)| > 0.3` comes back at **+0.109**. A\* (3.1%) and greedy (3.8%)
+  are used equally and both are marginal.
+- **There is almost nothing to select.** Deploying each algorithm alone under identical energy
+  accounting, the per-map oracle (Virtual Best Solver) beats the single best algorithm by only a few
+  percent. **Dijkstra wins 0% of maps** — with an admissible Manhattan heuristic and terrain costs
+  >= 1, A\* provably never expands more, so it is a dominated action. And the trained agent already
+  sits ~3 points below the ceiling of its own toolkit. The controller is not underperforming; the
+  instrument is blunt.
+- **Turning fog off was the mistake.** It bought +10 points of raw success and destroyed every
+  interesting behaviour. Under fog the same system buys information *adaptively* (Sense 6.5% on open
+  maps vs 27.6% on cluttered, corr +0.281) and re-plans continuously (10.4 plans/episode, 92% of
+  episodes); with fog off it collapses to plan-once-then-idle (**Idle 53.9%**, Sense 0%). We
+  optimised raw success and it walked us out of the regime worth studying.
 
-So the emerging story is *"learned algorithm selection emerges only when the cost structure is
-observable, and provably cannot under partial information"* — a positive result and a clean negative,
-with the environment ablations (fog on/off, terrain on/off) already run as controls. The decisive
-metric — the per-map roughness↔A\*-usage correlation on the finished fog-off run — is being measured;
-see [`docs/RESUME.md`](docs/RESUME.md).
+So the project's own measurements now point somewhere sharper than algorithm selection — which is
+one-shot, full-information, and solved since SATzilla (2008). The live question is **embodied
+metareasoning**: when thinking and moving draw on *one* budget under partial observability, the right
+amount of compute *changes mid-episode* as sensing reveals structure. No fixed algorithm and no
+one-shot selector can do that, and two of the three required behaviours already emerged on their own.
+
+Everything above is reproducible from checkpoints via `genesis/experiments/` (see
+[`docs/RESUME.md`](docs/RESUME.md) and [`docs/Audit_and_Tier1_Plan_2026-08.md`](docs/Audit_and_Tier1_Plan_2026-08.md)).
 
 ## Stack
 

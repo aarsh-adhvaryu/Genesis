@@ -111,11 +111,14 @@ multi-seed runner; and v1 (13 atoms, curriculum, PAIRED) kept as an honest super
 
 ### 3.1 The three reasons it fails today, in order of severity
 
-**R1 — With fog off, the learned decision is one a decision tree makes.** Look at the map, pick an
+**R1 — With fog off, the decision is one-shot and full-information.** Look at the map, pick an
 algorithm, run it: that is per-instance algorithm selection, mature since SATzilla (2008). RL adds
-nothing, and the tree baseline wins. No top venue takes that framing.
+no capability the framework lacks. (Measured in §5.2: a depth-2 tree recovers only 21–44 % of the
+headroom, so the naive "a tree beats your RL" objection does *not* land — but see R2.)
 
-**R2 — The effect size is 4 %.** Even a perfect method can only claim the VBS–SBS gap.
+**R2 — The effect size is 4–9 %, and that is the binding constraint.** Even a perfect oracle can
+only claim the VBS–SBS gap. §5.1 sweeps eleven worlds and none exceeds +11.3 %. The bottleneck is
+not the difficulty of the decision but the size of the prize.
 
 **R3 — We removed the difficulty, three times, each for a locally good reason.**
 - Fog turned **off** "to make selection learnable" → deleted the information asymmetry (1.3).
@@ -228,3 +231,76 @@ Neural A\* / learned heuristics, UED. Then figures, generated only by Phase 2 sc
 - Gate before any retrain: measured VBS–SBS gap > 20 %.
 - Phase 1 success criterion: the trained controller **exceeds VBS over fixed policies** under fog,
   with plan-expense varying with `frac_known` *within* episodes.
+
+---
+
+## Part 5 — Phase 0 executed (same day): the gate says config tuning cannot rescue selection
+
+The measurement layer of Part 4 is built, tested (7 new tests) and run. Results below; all
+reproducible with `python -m genesis.experiments.headroom --sweep` and
+`python -m genesis.experiments.selection`.
+
+### 5.1 Headroom sweep — 11 candidate worlds at 64×64, none clears the gate
+
+Penalized cost (unsolved maps charged `b0`), 64 maps per world, ~55 s each:
+
+| world | VBS−SBS headroom | SBS | VBS picks A\* / Dijkstra / Greedy |
+|---|---|---|---|
+| **loose budget (b0 × 2)** | **+11.3 %** | greedy | 59 / **0** / 41 % |
+| fog OFF | +9.9 % | greedy | 48 / **0** / 52 % |
+| terrain_cost 2 (mild) | +8.3 % | astar | 59 / **0** / 41 % |
+| terrain_block 24 | +5.8 % | astar | 70 / **0** / 30 % |
+| comb traps only | +5.5 % | greedy | 61 / **0** / 39 % |
+| **baseline (as trained)** | **+5.5 %** | greedy | 64 / **0** / 36 % |
+| bimodal walls (≤0.35) | +5.4 % | greedy | 61 / **0** / 39 % |
+| tight budget (b0 × 0.6) | +2.6 % | astar | 75 / **0** / 25 % |
+| mazes only | +2.2 % | astar | 83 / **0** / 17 % |
+| terrain_cost 24 (severe) | +1.1 % | astar | 81 / **0** / 19 % |
+| always rough (0.5–0.6) | +0.6 % | greedy | 72 / **0** / 28 % |
+
+**No knob reaches the 20 % gate.** Three findings, two of which contradict assumptions written into
+`CLAUDE.md`:
+
+1. **A looser budget creates MORE headroom, not less** (+11.3 % at b0×2 vs +2.6 % at b0×0.6). The
+   locked assumption was "the budget must BIND: b0 tuned so full Dijkstra isn't always affordable."
+   That is backwards — when the budget is tight, nothing but cheap greedy is affordable, so *there is
+   no choice to make*. Tightening the budget removed the decision it was supposed to create.
+2. **Fog roughly halves the headroom** (+5.5 % on vs +9.9 % off), confirming the mechanism: a plan
+   over a mostly-unknown map is a plan over an imagined flat world, where A\* and greedy return the
+   same route. So the regime with the *interesting behaviour* is the regime with the *least*
+   selection signal — the central tension, now quantified rather than argued.
+3. **Dijkstra wins 0 % of maps in all 11 worlds.** Not a tuning artefact: with an admissible
+   Manhattan `h` and terrain ≥ 1, A\* provably never expands more for the same optimal answer. One
+   third of the portfolio is dead by construction.
+
+### 5.2 Decision-tree control — the prize is too small for anyone to win
+
+Depth-≤2 tree on (roughness, clutter, goal\_dist), scored by **deployed cost**, 192 maps:
+
+| world | SBS | tree | VBS | headroom | captured by the tree |
+|---|---|---|---|---|---|
+| fog ON (as trained) | 257.9 | 253.2 | 247.1 | +4.4 % | 44 % |
+| fog OFF | 196.5 | 193.2 | 180.5 | +8.9 % | 21 % |
+| loose budget | 390.6 | 381.5 | 358.9 | +8.8 % | 29 % |
+
+The tree captures only 21–44 %, so per-instance selection here is **not** trivially solvable — the
+naive "a decision tree beats your RL" objection does not land. But that is cold comfort: the entire
+prize is 4–9 %, and even a perfect oracle cannot claim more. The fitted trees are also visibly
+degenerate (the fog-OFF tree splits `clutter` at 0.531 and then again at 0.523 — a near-duplicate
+split, the signature of a feature space with almost no structure to find).
+
+**The bottleneck is not the difficulty of the decision. It is the size of the prize.**
+
+### 5.3 What this settles
+
+- **Selection is the wrong axis, and no configuration of this world makes it the right one.** Phase 1
+  must be structural (anytime partial plans, Weighted-A\*(ε), plan budget as an action), not a knob.
+- **The budget should be loosened, not tightened** — reversing a locked decision, on evidence.
+- **Fog must stay ON** despite costing selection headroom, because it is the only regime where the
+  system produced emergent resource-rational behaviour (adaptive sensing, continuous re-planning).
+- Accordingly the thesis moves off "which algorithm to deploy" and onto **how much to think, and
+  when** — the embodied-metareasoning framing of §3.2, where fog is an asset rather than a tax.
+
+**Revised Phase 1 gate:** measure headroom on the *anytime* action space (partial plans usable,
+Weighted-A\*(ε), think-cheap vs think-hard), with `b0` loosened per finding 1. If that still fails
+the 20 % gate, the negative result is the paper — and Parts 1 and 5 already contain most of it.

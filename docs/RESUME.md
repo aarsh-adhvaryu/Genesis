@@ -1,76 +1,93 @@
 # GENESIS — Resume / Handoff
 
 > One-page "where are we, what's next" so any session can continue without re-deriving context.
-> Deep design history lives in `CLAUDE.md`; this is the fast path.
+> Deep design history lives in `CLAUDE.md`. The current diagnosis and plan live in
+> [`Audit_and_Tier1_Plan_2026-08.md`](Audit_and_Tier1_Plan_2026-08.md) — read that second.
 
-## TL;DR (state as of the fog-off warm-start run)
-The project runs, is tested (125 tests green), and is on GitHub. The **current live experiment**
-is the make-or-break one for the paper: does the controller pick **A\* on clean maps / Greedy on
-rough maps** (context-dependent algorithm selection) when terrain is fully observable? Early signal
-(≤220 iters) is promising — A\* usage inverted from 0.3% (fog) to 4.5% (no-fog) and now *exceeds*
-greedy — but the decisive metric (roughness ↔ A\*-share correlation) has not been measured on the
-finished run yet.
+## TL;DR (2026-08-18)
+The system works and is tested (132 tests). **The scientific bet has been measured and it failed,
+and we now know exactly why.** The controller was asked to choose among search algorithms in a world
+where the choice is worth almost nothing. The project is not stuck on training — it is stuck on
+having built an environment that does not reward the behaviour we wanted.
+
+The response is a **measurement layer** (`genesis/experiments/`) that answers "how much is there to
+win here?" in minutes, with no learned policy in the loop, so environment design stops being an
+8-hour gamble. **Do not train again until the headroom gate passes.**
 
 ## What GENESIS v2 is (in one breath)
-A PPO **controller** picks among **complete, budget-capped search algorithms** (Plan-A\*,
-Plan-Dijkstra, Plan-Greedy) + **Follow** (walk the route) + **Sense** + **Idle**, on 128×128 grids
-with weighted terrain and a finite energy budget. Thesis: under a joint **compute + physical**
-budget it learns *which search algorithm to deploy per map* — approaching the per-map Virtual Best
-Solver. (v1 was 13 sub-algorithmic atoms + PAIRED; abandoned after it collapsed — see CLAUDE.md.)
+A PPO **controller** picks among **complete, budget-capped search algorithms** (Plan-A\*, Dijkstra,
+Greedy) + **Follow** (walk the route) + **Sense** + **Idle**, on 128×128 grids with weighted terrain,
+a finite energy budget, and fog of war. Planning and moving debit the **same** energy pool. (v1 was
+13 sub-algorithmic atoms + PAIRED; superseded — see `CLAUDE.md`.)
 
-## The results so far (honest)
+## The results, honestly (all re-measured 2026-08-18)
+
 | run | success | selection? | takeaway |
 |---|---|---|---|
-| v1 (13 atoms + PAIRED, 1500) | ~55% | none (memory ~0%) | atoms don't compose; degenerate collapse on traps |
-| v2 fog, 6000 iters | **76%** | **NO** (A\* 0.3%, roughness↔A\* corr −0.05) | fog hides terrain ⇒ planner sees a flat world ⇒ A\* strictly dominated |
-| v2 **no-fog warm-start** (live) | ~80–85% | **early YES** (A\* 4.5% > greedy 3.3%) | full visibility makes A\* worth its expansions; correlation TBD |
+| v1 (13 atoms + PAIRED, 1500) | ~55 % | none | atoms don't compose; degenerate collapse on traps |
+| **v2 fog ON, 6000 it** (`runs/v2_128`) | **71.1 %** | **no** (A\* 0.6 %, Dijkstra 0.0 %) | but Idle 5.0 %, Sense 20.3 % and **adaptive**, 10.4 re-plans/episode |
+| **v2 fog OFF, 1000 it** (`runs/v2_128_nofog`) | **81.6 %** | **no** (corr = **+0.109**, threshold was 0.3) | Idle **53.9 %**, Sense 0 %, ~2.4 re-plans/ep |
+| terrain OFF control (`runs/v2_128_noterrain_1000`) | 66 % | none | uniform costs ⇒ nothing to select on |
 
-**Key mechanistic finding:** under fog, `_known_terrain` = true-cost-where-sensed / 1.0-where-unknown,
-so a plan over a mostly-unknown map is over a *flat* world → A\* and Greedy return ~the same route and
-A\* just costs more. Removing fog is what makes selection *learnable*. (Measured at 128, fog off:
-CLEAN Greedy 178.6 vs A\* 116.0 → A\* wins; ROUGH A\* exceeds the 1024-expansion budget → Greedy wins.
-So expect A\*-on-clean / Greedy-on-rough, i.e. a *negative* roughness↔A\*-share correlation.)
+**Three findings that reframe the project:**
+1. **No algorithm selection in either regime.** The pre-registered test (`|corr| > 0.3`) fails at
+   +0.109. The previous "early YES, A\* 4.5 % > greedy 3.3 %" reading was taken at ~220 updates; by
+   1000 updates A\* (3.1 %) and greedy (3.8 %) are level and both marginal.
+2. **There is nothing to select.** Perfect per-map selection is worth only a few percent, Dijkstra is
+   *provably dominated* (admissible Manhattan `h` + terrain ≥ 1 ⇒ A\* never expands more) and wins
+   0 % of maps, and the agent already sits ~3 points below the ceiling of its own tools.
+3. **Turning fog off was the mistake.** It bought +10 points of success and destroyed every
+   interesting behaviour: adaptive sensing (6.5 % on open maps → 27.6 % on cluttered, corr +0.281)
+   and pervasive re-planning both exist **only** under fog. We optimised raw success and it walked us
+   out of the regime where the paper lives.
 
-## Controls / ablations already banked (in `runs/`, gitignored — keep local backups)
-- `runs/v2_128_noterrain_1000` — uniform costs, 66%, **no selection** (the terrain-off control).
-- `runs/v2_128` — fog-on, 6000 iters, 76%, **no selection** (the fog-on control).
-- `runs/v2_128_nofog` — fog-off warm-start (the candidate positive result).
+## The measurement layer (new, `genesis/experiments/`)
+```bash
+python -m genesis.experiments.headroom               # gate: VBS-SBS gap for the training config
+python -m genesis.experiments.headroom --sweep       # which env knobs CREATE a decision worth making
+python -m genesis.experiments.selection --ckpt runs/v2_128/ckpt   # what the agent does + tree control
+```
+- **`baselines.py`** — each algorithm deployed alone through the real `step_v2` (identical fog,
+  terrain, revisit and mask accounting), plus **SBS** and the per-map **VBS oracle**. Unsolved maps
+  are charged the full budget `b0` (ASlib/PAR convention) so a policy can't look cheap by solving
+  only easy maps.
+- **`headroom.py`** — the **pre-registered gate: do not retrain until VBS−SBS > 20 %.**
+- **`selection.py`** — agent behaviour analysis, plus the falsification a reviewer asks for first:
+  can a **depth-≤2 decision tree** on cheap map features capture the headroom? If yes, per-instance
+  selection here is trivial and RL cannot claim credit.
 
 ## NEXT ACTIONS (in priority order)
-1. **When the no-fog run finishes: measure the correlation.** Run
-   `/tmp/.../analyze_selection.py` (per-map-class A\*/greedy split + roughness↔A\*-share correlation).
-   `|corr| > 0.3` = context-dependent selection = the **positive result** the paper needs.
-2. **Build baselines + VBS** — each algorithm alone under identical energy accounting, + the per-map
-   oracle. No training; ~1 day. Converts "A\* is 4.5%" into "agent reaches X% of the oracle." This is
-   REQUIRED for any venue and is the paper's headline measurement.
-3. **Freeze the environment**, then **multi-seed (≥3)** the headline configs (fog-on, fog-off,
-   terrain-off) via `instrument.multi_seed_run`. Stop redesigning the substrate.
-4. **Related-work survey** (algorithm portfolios / SATzilla, neural A\* / learned heuristics, UED) to
-   position the wedge: *learned algorithm selection under a joint compute+physical budget*.
-5. Optional: Robust PLR (the #1 UED reviewer ask); composition-forcing eval maps.
+1. **Run the gate.** `python -m genesis.experiments.headroom --sweep`. If no config knob clears
+   20 %, headroom needs *structural* change, not tuning.
+2. **Phase 1 — restore the difficulty** (five small, localised edits; see the audit doc §4):
+   fog back ON; **anytime partial plans** (drop the `plan_found` gate on Follow); **terrain surprise
+   triggers a re-plan**; **Weighted-A\*(ε) replaces Dijkstra**; **plan budget becomes an action**.
+   Re-measure headroom after each. Train only when the gate passes.
+3. **Phase 2 — rigor**: multi-seed for `train_v2` (currently v1-only ⇒ every v2 number is n = 1),
+   ablation scripts, held-out topology transfer, fix `bench.py` (still benchmarks v1).
+4. **Phase 3 — paper.** Related work first; it fixes the framing.
 
-## Publication read (calibrated)
-- Workshop (RL / negative-results): ~50% as-is, 70–80% with a writeup.
-- TMLR / NeurIPS D&B: ~30–45% with baselines+VBS+multi-seed.
-- Tier-1 main track: ~10% as-is; ~30–40% IF the no-fog run yields a real selection correlation
-  (positive result) alongside the fog-on mechanistic negative (when-it-fails). That pairing —
-  "selection emerges only when terrain is observable, and provably can't under fog" — is the strong paper.
-- **The single number that moves the estimate: the roughness↔A\*-share correlation on the finished no-fog run.**
+## The framing that makes this tier-1
+Not "algorithm selection" (one-shot, full-information, solved since SATzilla 2008 — a decision tree
+does it). Instead: **embodied metareasoning — when thinking and moving draw on one budget under
+partial observability, how should an agent allocate thought?** The right amount of compute *changes
+mid-episode* as sensing reveals structure, which no fixed algorithm and no one-shot selector can do.
+**We are two-thirds there already** — adaptive sensing and pervasive re-planning both exist under
+fog. The missing third is choosing *how hard* to think, and it is blocked by exactly the three
+decisions Phase 1 reverses.
 
-## How to run (one command each)
+## How to run
 ```bash
-# train (fog off, warm-started; resumes if it reboots; guard auto-starts-fresh on a config change)
-GENESIS_SIZE=128 GENESIS_ENVS=32 GENESIS_UPD=2000 GENESIS_FOG=0 \
-GENESIS_WARM=runs/v2_128/ckpt XLA_PYTHON_CLIENT_PREALLOCATE=false python -m genesis.train_v2
-# watch
-python -m genesis.watch runs/v2_128_nofog/ckpt --fog     # -> http://localhost:8000
-# tests
-JAX_PLATFORMS=cpu python -m pytest -q
+source .venv/bin/activate
+JAX_PLATFORMS=cpu python -m pytest -q                        # 132 tests
+GENESIS_SIZE=128 GENESIS_ENVS=32 GENESIS_UPD=2000 \
+XLA_PYTHON_CLIENT_PREALLOCATE=false python -m genesis.train_v2    # fog ON by default
+python -m genesis.watch runs/v2_128/ckpt --fog               # -> http://localhost:8000
 ```
 
 ## Environment gotchas (learned the hard way)
 - **WSL was OOM-killing the VM during XLA compile of the 128×128 scan** (not a GPU/power fault).
   Fixed via `C:\Users\<you>\.wslconfig`: `memory=24GB`, `swap=16GB`, `processors=16`; `wsl --shutdown`.
-- Warm-start (`GENESIS_WARM`) carries weights+normalizer across an env change; `resume` refuses to
-  cross a config change (fingerprint guard) so you don't silently continue an incompatible agent.
+- Warm-start (`GENESIS_WARM`) carries weights + normalizer across an env change; `resume` refuses to
+  cross a config change (fingerprint guard).
 - Commit often — an earlier hard reboot zeroed a git object (recovered).

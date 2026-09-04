@@ -260,14 +260,42 @@ learns, THEN thicken (more primitives, full obs, energy budget, PAIRED).
   `PLAN_UNIT` 0.2→**0.05**, `terrain_cost` 4→**8**. **Measured contrast (32×32, total = plan+walk):
   CLEAN Greedy 26.0 vs A* 26.8 (greedy wins) | ROUGH Greedy 141.5 vs A* 52.2 (A* wins 2.7×)** ⇒ the
   controller must LOOK at terrain and DECIDE. 125 tests green.
-- **Resume here — LONG RUN (2000–5000 iters), no code edits during it.** Archive the old run, then:
-  `GENESIS_SIZE=128 GENESIS_ENVS=32 GENESIS_UPD=3000 XLA_PYTHON_CLIENT_PREALLOCATE=false python -m
-  genesis.train_v2` (starts FRESH — the cfg guard sees the terrain change; resumes after a reboot).
-  Watch: `python -m genesis.watch runs/v2_128/ckpt --fog`. **Success metric = Plan-A* share rising on
-  ROUGH maps while greedy stays on CLEAN maps** (per-map selection), not raw success%. THEN: portfolio
-  BASELINES (each algo alone, same energy accounting) + **VBS oracle** (per-map best) — approach-VBS =
-  learned selection (the headline), exceed-VBS = novel procedure. Ablation ready: `runs/v2_128_noterrain_1000`
-  (uniform costs, 66%, NO selection) is the control vs terrain-on.
+- [x] **AUDIT + MEASUREMENT LAYER (2026-08-18) — the bet was measured and it FAILED.** Full write-up:
+  `docs/Audit_and_Tier1_Plan_2026-08.md`. (a) The pre-registered selection test
+  `|corr(roughness, Plan-A* share)| > 0.3` came back at **+0.109** on the finished fog-off agent —
+  A* 3.1% vs greedy 3.8%, level and marginal. The earlier "A* 4.5% > greedy" reading was at ~220
+  updates and did not survive to 1000. (b) **There is nothing to select:** deploying each algorithm
+  alone under identical energy accounting, the per-map VBS beats the single best algorithm by only
+  **+5.5%** (64², fog on), **Dijkstra wins 0% of maps in ALL 11 swept worlds** (provably dominated:
+  admissible Manhattan h + terrain>=1 ⇒ A* never expands more), and the agent already sits ~3 points
+  under its own toolkit's ceiling. (c) **Turning fog OFF was the mistake** — it bought +10 points of
+  success and destroyed everything interesting: fog-ON has Idle 5.0%, Sense 20.3% and **adaptive**
+  (6.5% open vs 27.6% cluttered, corr +0.281), 10.4 re-plans/ep; fog-OFF has **Idle 53.9%**, Sense 0%,
+  ~2.4 re-plans/ep.
+- [x] **`genesis/experiments/` — the measurement layer** (baselines/SBS/**VBS oracle** through the
+  real `step_v2`, unsolved maps charged `b0` per the ASlib/PAR convention; `headroom.py` = the
+  **pre-registered gate, don't retrain until VBS−SBS > 20%**; `selection.py` = agent analysis +
+  the **depth-≤2 decision-tree control** a reviewer demands first). `train_v2.make_env_config` is now
+  the single source of truth so a measurement can't drift from the trained config. 7 new tests.
+- [x] **HEADROOM SWEEP (11 worlds, 64²): NO config knob clears the 20% gate.** Best is
+  **+11.3% (loose budget b0×2)**, then fog-OFF +9.9%, mild terrain +8.3%; baseline +5.5%. Two
+  surprises that contradict the design assumptions in this file: **(i) a LOOSER budget creates MORE
+  headroom, not less** (tight budget = +2.6%: when nothing but cheap greedy is affordable there is no
+  choice to make — so "the budget must BIND" was tuned the wrong way); **(ii) fog roughly HALVES the
+  headroom** (+5.5% vs +9.9%), so the regime with the interesting behaviour is the regime with the
+  least selection signal. ⇒ **selection is the wrong axis; config tuning cannot rescue it.**
+- **RESUME HERE — do NOT launch another training run.** Next = Phase 1 of the audit doc: five small
+  STRUCTURAL edits, each re-measured with `python -m genesis.experiments.headroom` (~1 min/config)
+  before the next: fog back ON; **anytime partial plans** (drop the `plan_found` gate on Follow so a
+  truncated search is still worth something); **terrain surprise triggers a re-plan**;
+  **Weighted-A*(ε) replaces the dominated Dijkstra**; **plan budget becomes an action** (think-cheap
+  vs think-hard). Train only when the gate passes.
+- **THESIS REFRAME (2026-08-18):** not "algorithm selection" (one-shot, full-information, solved
+  since SATzilla 2008 — a depth-2 tree does it), but **embodied metareasoning**: thinking and moving
+  debit ONE budget under partial observability, so the right amount of compute *changes mid-episode*
+  as sensing reveals structure. No fixed algorithm and no one-shot selector can do that. **Two of the
+  three required behaviours already emerged on their own** (adaptive sensing, pervasive re-planning);
+  the missing third is choosing *how hard* to think, blocked by exactly the edits above.
 
 - **⚠️ CRASH INSTABILITY (2026-07-15): the laptop REBOOTS under GPU load** — happened repeatedly, even
   on a short 128×128 benchmark. Root cause looks like power/thermal, not code. **Work CPU-only**
