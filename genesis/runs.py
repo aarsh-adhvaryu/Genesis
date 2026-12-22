@@ -74,7 +74,7 @@ def load_checkpoint(ckpt_dir: str):
         meta = json.load(f)
     if "n_actions" not in meta:
         raise ValueError(f"{ckpt_dir} was saved by the code before the cleanup. "
-                         "Check out the git tag `before-cleanup` to load it.")
+                         "Check out the branch `before-cleanup` to load it.")
     env_cfg = dict(meta["env_cfg"])
     env_cfg["topologies"] = tuple(env_cfg["topologies"])
     cfg = EnvConfig(**env_cfg)

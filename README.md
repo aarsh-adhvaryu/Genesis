@@ -81,10 +81,10 @@ indications.
 ## Older versions
 
 Everything removed in the December 2026 cleanup (the 13-primitive agent, the PAIRED curriculum, the
-planner-choice analysis and the old design documents) is kept under the git tag `before-cleanup`:
+planner-choice analysis and the old design documents) is kept on the branch `before-cleanup`:
 
 ```bash
 git checkout before-cleanup
 ```
 
-Checkpoints trained before the cleanup also need that tag.
+Checkpoints trained before the cleanup also need that branch.
