@@ -1,152 +1,215 @@
-"""env.py — the minimal 2D motor: reset / step / obs.
+"""env.py - the environment: one robot, one battery, six actions.
 
-Everything here is branchless (jnp.where, not Python if) so it is clean under jit + vmap with no
-Python loops in the hot path. cfg (EnvConfig) is STATIC: pass it as a static arg to jit.
+  0 Idle           do nothing (still costs a little energy)
+  1 Plan-A*        think: search for a route over the part of the map known so far
+  2 Plan-Dijkstra      "
+  3 Plan-Greedy        "
+  4 Follow         move: walk the planned route for up to FOLLOW_STEPS cells
+  5 Sense          look: reveal the area around the robot (only useful with fog)
 
-Stage-1 scope: a 4-direction motor + collision + goal/timeout + a minimal observation. The
-action->effect step is isolated in `apply_action` so Stage 3 can replace the 4 moves with the 13
-primitives WITHOUT changing step()/the training loop. Energy budget, dynamic traversal COST, and
-the full observation arrive in later stages.
+Planning costs energy per cell expanded, walking costs energy per step (more on rough ground and on
+cells already visited), and sensing has a flat price. All of it comes from the same battery, and the
+episode ends when the battery is empty.
+
+Planning uses the KNOWN map and assumes unknown cells are free. Following happens on the REAL map, so
+a route can run into a wall the robot had not seen. It then stops and has to plan again.
 """
 
 from __future__ import annotations
 
+import chex
 import jax
 import jax.numpy as jnp
 from jax import lax
 
 from genesis.config import EnvConfig
-from genesis.generate import WALL, generate, reveal_disc
-from genesis.state import SearchState, current_target, selected_waypoint
+from genesis.generate import generate, make_terrain, reveal_disc
+from genesis.grid import DELTAS, WALL
+from genesis.search import ASTAR, DIJKSTRA, GREEDY, best_first
 
-# Action -> (drow, dcol). 0=up, 1=down, 2=left, 3=right. (row,col) convention.
-DELTAS = jnp.array([[-1, 0], [1, 0], [0, -1], [0, 1]], dtype=jnp.int32)
-N_ACTIONS = 4
-# one-hot depth for the primitive-history obs block; MUST equal primitives.N_PRIMITIVES
-# (kept local to avoid an env<-primitives import cycle; the count is fixed at 13 by design).
-_N_PRIMITIVES = 13
+A_IDLE, A_ASTAR, A_DIJKSTRA, A_GREEDY, A_FOLLOW, A_SENSE = 0, 1, 2, 3, 4, 5
+N_ACTIONS = 6
+ACTION_NAMES = ("Idle", "Plan-A*", "Plan-Dijkstra", "Plan-Greedy", "Follow", "Sense")
+
+# --- energy prices ---
+PLAN_UNIT = 0.05     # per cell expanded. Larger maps need more expansions, so a price much above
+                     # this makes A* unaffordable at 128 x 128.
+FOLLOW_MOVE = 1.0    # per step, times the terrain cost, times (1 + earlier visits to that cell)
+FOLLOW_STEPS = 8     # cells walked per Follow
+SENSE_COST = 5.0     # flat
+IDLE_FACTOR = 2.0    # idling all the time empties the battery in max_steps / IDLE_FACTOR actions
 
 
-def _dest_cell(p: jax.Array, action: jax.Array, grid: jax.Array, cfg: EnvConfig) -> jax.Array:
-    """Destination of `action` from p with wall collision (wall -> stay put). Returns (2,) int32."""
+def _idle_cost(cfg: EnvConfig) -> float:
+    return IDLE_FACTOR * cfg.b0 / cfg.max_steps
+
+
+def plan_budget(cfg: EnvConfig) -> int:
+    """Most cells one Plan may expand. On a large map this is far less than the whole map."""
+    return min(4 * (cfg.height + cfg.width), cfg.height * cfg.width)
+
+
+@chex.dataclass
+class State:
+    grid: chex.Array         # (H,W) int8  {0 empty,1 wall,2 goal}
+    agent_pos: chex.Array    # (2,) int32
+    goal_pos: chex.Array     # (2,) int32
+    visit_counts: chex.Array  # (H,W) int32
+    terrain: chex.Array      # (H,W) f32  per-cell walk-cost multiplier (1.0 = highway, >1 = rough)
+    energy: chex.Array       # () f32  remaining budget
+    known: chex.Array        # (H,W) bool  fog-sensed cells
+    route_dir: chex.Array    # (H,W) int32  forward step along the last plan (-1 = off-route)
+    plan_found: chex.Array   # () bool  did the last Plan reach the goal?
+    last_algo: chex.Array    # () int32  which algo produced the current plan (-1 = none)
+    step_count: chex.Array   # () int32
+    done: chex.Array         # () bool
+
+
+def reset(key: jax.Array, cfg: EnvConfig) -> State:
+    """Start an episode on a new random map with a full battery."""
+    k_map, k_terrain = jax.random.split(key)
+    m = generate(k_map, cfg)
     H, W = cfg.height, cfg.width
-    p_prime = jnp.clip(p + DELTAS[action], jnp.array([0, 0]), jnp.array([H - 1, W - 1]))
-    is_wall = grid[p_prime[0], p_prime[1]] == WALL
-    return jnp.where(is_wall, p, p_prime)
-
-
-def action_costs(state: SearchState, cfg: EnvConfig) -> jax.Array:
-    """(N_ACTIONS,) energy cost of each action = base_cost * (1 + visit_count[destination]).
-
-    Exposed for the budget-masking that the expensive primitives need (added with the 13-primitive
-    action interface). The motor's costs are near-uniform, so masking rarely binds yet.
-    """
-    p = state.agent_pos
-    dests = jax.vmap(lambda a: _dest_cell(p, a, state.grid, cfg))(jnp.arange(N_ACTIONS))  # (A,2)
-    vc = state.visit_counts[dests[:, 0], dests[:, 1]].astype(jnp.float32)                 # (A,)
-    return cfg.base_cost * (1.0 + vc)
-
-
-def apply_action(state: SearchState, action: jax.Array, cfg: EnvConfig) -> SearchState:
-    """The motor (Stage-1 = 4-dir move). Updates agent_pos (collision), visit_counts, and energy.
-
-    Math (branchless):
-        p_next = clip(p+Δ) if not wall else p            # walls block -> no-op
-        cost   = base_cost * (1 + visit_count[p_next])   # dynamic traversal cost (BEFORE increment)
-        visit_counts[p_next] += 1 ;  energy -= cost
-    """
-    p = state.agent_pos
-    p_next = _dest_cell(p, action, state.grid, cfg)
-    # dynamic cost uses the visit count BEFORE this entry: 1st visit -> base, 2nd -> 2*base, ...
-    cost = cfg.base_cost * (1.0 + state.visit_counts[p_next[0], p_next[1]].astype(jnp.float32))
-    visit_counts = state.visit_counts.at[p_next[0], p_next[1]].add(1)
-    # passive sensing: reveal the sensor disc around the new position (no-op cost when fog is off)
-    known = reveal_disc(state.known, p_next, cfg.sensor_radius, cfg) if cfg.fog_enabled else state.known
-    return state.replace(
-        agent_pos=p_next, visit_counts=visit_counts, energy=state.energy - cost, known=known
+    return State(
+        grid=m.grid, agent_pos=m.agent_pos, goal_pos=m.goal_pos,
+        visit_counts=jnp.zeros((H, W), jnp.int32), terrain=make_terrain(k_terrain, cfg),
+        energy=jnp.float32(cfg.b0), known=m.known,
+        route_dir=-jnp.ones((H, W), jnp.int32), plan_found=jnp.bool_(False),
+        last_algo=jnp.int32(-1), step_count=jnp.int32(0), done=jnp.bool_(False),
     )
 
 
-def step(state: SearchState, action: jax.Array, cfg: EnvConfig):
-    """One environment step. Returns (next_state, reward, done).
+def _passable_known(state: State) -> jax.Array:
+    """Search space: NOT (known AND wall). Unknown cells are optimistically passable."""
+    return ~(state.known & (state.grid == WALL))
 
-    Math:
-        reached   = (p_next == goal)
-        exhausted = (energy <= 0)                          # budget spent -> failure
-        done      = reached | (step+1 >= max_steps) | exhausted
-        reward    = R_goal*reached - time_penalty + lambda_budget*(max(energy,0)/B0)
-    """
+
+def _known_terrain(state: State) -> jax.Array:
+    """Terrain the planner can see: true cost where sensed, optimistically CHEAP (1.0) where unknown
+    - the same freespace optimism as the walls (discover the real cost on arrival)."""
+    return jnp.where(state.known, state.terrain, jnp.float32(1.0))
+
+
+def _do_plan(state: State, algo_mode: int, cfg: EnvConfig) -> State:
+    """Run one budget-capped search; store the route; charge energy = n_expanded * PLAN_UNIT."""
+    res = best_first(_passable_known(state), state.agent_pos, state.goal_pos,
+                     jnp.int32(algo_mode), plan_budget(cfg), cfg, terrain=_known_terrain(state))
+    cost = res.n_expanded.astype(jnp.float32) * PLAN_UNIT
+    return state.replace(route_dir=res.route_dir, plan_found=res.found,
+                         last_algo=jnp.int32(algo_mode), energy=state.energy - cost)
+
+
+def _do_follow(state: State, cfg: EnvConfig) -> State:
+    """Walk the stored route over the TRUE grid for up to FOLLOW_STEPS; a wall-surprise stops it and
+    drops the plan (route through an assumed-open cell that is really a wall -> must re-plan)."""
+    H, W = cfg.height, cfg.width
+    lo = jnp.array([0, 0])
+    hi = jnp.array([H - 1, W - 1])
+
+    def step(carry, _):
+        pos, energy, known, visits, alive, surprised = carry
+        d = state.route_dir[pos[0], pos[1]]
+        off_route = d < 0
+        nxt = jnp.clip(pos + DELTAS[jnp.maximum(d, 0)], lo, hi)
+        is_wall = state.grid[nxt[0], nxt[1]] == WALL
+        surprise = alive & (~off_route) & is_wall        # route pointed into a real (true-grid) wall
+        blocked = off_route | is_wall
+        move = alive & (~blocked)
+        new_pos = jnp.where(move, nxt, pos)
+        v = visits[new_pos[0], new_pos[1]].astype(jnp.float32)
+        terr = state.terrain[new_pos[0], new_pos[1]]
+        energy = energy - jnp.where(move, FOLLOW_MOVE * terr * (1.0 + v), 0.0)
+        visits = visits.at[new_pos[0], new_pos[1]].add(jnp.where(move, 1, 0))
+        known = reveal_disc(known, new_pos, cfg.sensor_radius, cfg) if cfg.fog_enabled else known
+        return (new_pos, energy, known, visits, alive & (~blocked), surprised | surprise), None
+
+    init = (state.agent_pos, state.energy, state.known, state.visit_counts,
+            jnp.bool_(True), jnp.bool_(False))
+    (pos, energy, known, visits, _, surprised), _ = lax.scan(step, init, None, length=FOLLOW_STEPS)
+    reached = (pos[0] == state.goal_pos[0]) & (pos[1] == state.goal_pos[1])
+    # a surprise wall means the route is wrong, so the plan is dropped
+    plan_found = state.plan_found & (~surprised) & (~reached)
+    return state.replace(agent_pos=pos, energy=energy, known=known, visit_counts=visits,
+                         plan_found=plan_found)
+
+
+def _do_sense(state: State, cfg: EnvConfig) -> State:
+    known = reveal_disc(state.known, state.agent_pos, cfg.burst_radius, cfg) if cfg.fog_enabled \
+        else state.known
+    return state.replace(known=known, energy=state.energy - SENSE_COST)
+
+
+def apply_action(state: State, action: jax.Array, cfg: EnvConfig) -> State:
+    """Carry out one action. Changes the state only; step() adds reward and termination."""
+    branches = (
+        lambda s: s.replace(energy=s.energy - _idle_cost(cfg)),  # Idle
+        lambda s: _do_plan(s, ASTAR, cfg),               # Plan-A*
+        lambda s: _do_plan(s, DIJKSTRA, cfg),            # Plan-Dijkstra
+        lambda s: _do_plan(s, GREEDY, cfg),              # Plan-Greedy
+        lambda s: _do_follow(s, cfg),                    # Follow
+        lambda s: _do_sense(s, cfg),                     # Sense
+    )
+    return lax.switch(jnp.clip(action, 0, N_ACTIONS - 1), branches, state)
+
+
+def action_mask(state: State, cfg: EnvConfig) -> jax.Array:
+    """(N_ACTIONS,) legal actions. Idle always legal; Plans need budget for >=1 expansion; Follow
+    needs a plan; Sense needs its cost (and only matters under fog)."""
+    can_plan = state.energy >= PLAN_UNIT
+    mask = jnp.array([True, can_plan, can_plan, can_plan,
+                      state.plan_found & (state.energy >= FOLLOW_MOVE),
+                      (state.energy >= SENSE_COST) & bool(cfg.fog_enabled)])
+    return mask.at[A_IDLE].set(True)
+
+
+def step(state: State, action: jax.Array, cfg: EnvConfig):
+    """One environment step. Returns (next_state, reward, done).
+    reward = R_goal on arrival - time_penalty + optional distance shaping (compass)."""
+    dist_before = jnp.abs(state.agent_pos - state.goal_pos).sum()
     moved = apply_action(state, action, cfg)
-    step_count = moved.step_count + jnp.int32(1)
+    dist_after = jnp.abs(moved.agent_pos - moved.goal_pos).sum()
+
+    step_count = moved.step_count + 1
     reached = jnp.all(moved.agent_pos == moved.goal_pos)
     timeout = step_count >= cfg.max_steps
     exhausted = moved.energy <= 0.0
     done = reached | timeout | exhausted
-    budget_term = cfg.lambda_budget * (jnp.maximum(moved.energy, 0.0) / cfg.b0)
-    reward = cfg.r_goal * reached.astype(jnp.float32) - cfg.time_penalty + budget_term
-    next_state = moved.replace(step_count=step_count, done=done)
-    return next_state, reward, done
-
-
-def reset(key: jax.Array, cfg: EnvConfig) -> SearchState:
-    """Build a fresh solvable episode. If the (isolated-goal) map placed the agent ON the goal,
-    mark it already done so the rollout never sees a degenerate start-on-goal trajectory."""
-    state = generate(key, cfg)
-    already_solved = jnp.all(state.agent_pos == state.goal_pos)
-    return state.replace(done=already_solved)
+    shaping = cfg.shaping_coef * (dist_before - dist_after).astype(jnp.float32)
+    reward = cfg.r_goal * reached.astype(jnp.float32) - cfg.time_penalty + shaping
+    return moved.replace(step_count=step_count, done=done), reward, done
 
 
 def obs_size(cfg: EnvConfig) -> int:
-    """Obs length: pos(2)+rel_goal(2)+KxK patch+budget(1)+memory(3)+goal_found(1)
-    + MxM occupancy crop + (L×13) primitive history + frac_known(1) + goal_known(1)
-    + scout_reached(1) + scout_dist(1)."""
-    return (4 + cfg.obs_patch * cfg.obs_patch + 1 + 3 + 1 + cfg.occ_crop * cfg.occ_crop
-            + cfg.history_len * _N_PRIMITIVES + 2 + 2)
+    M = cfg.occ_crop
+    # pos(2)+rel_goal(2)+budget(1)+frac_known(1)+plan_found(1)+last_algo one-hot(3)
+    # +on_route(1)+route_dir one-hot(4)+goal_known(1)+occ crop(M*M)+terrain crop(M*M)
+    return 2 + 2 + 1 + 1 + 1 + 3 + 1 + 4 + 1 + 2 * M * M
 
 
-def obs(state: SearchState, cfg: EnvConfig) -> jax.Array:
-    """Obs = concat[ pos/scale, rel_goal, KxK patch, energy/B0, mem(3), goal_found,
-                     MxM occupancy crop, frac_known, goal_known ].
-
-    Compass framing (fog decision): rel_goal is ALWAYS present — fog hides walls, not the goal
-    direction. The KxK patch is centered on the agent (wall-padded); under fog its UNKNOWN cells
-    read as the sentinel -1 (with the default sensor_radius == patch radius the patch is always
-    fully sensed, so this only bites for configs with a shorter sensor). The MxM egocentric
-    occupancy crop is the accumulated map memory: per cell {-1 unknown, 0 free, 1 wall}. When fog
-    is off, `known` is all-True so the patch is unchanged and occupancy is just the true local map.
-    """
-    H, W, K, M = cfg.height, cfg.width, cfg.obs_patch, cfg.occ_crop
-    r, rr = K // 2, M // 2
+def obs(state: State, cfg: EnvConfig) -> jax.Array:
+    """What the controller sees: compass to goal, budget, fog occupancy crop, and PLAN state (which
+    algorithm produced the current route, whether it reached the goal, and the route's next step)."""
+    H, W, M = cfg.height, cfg.width, cfg.occ_crop
+    rr = M // 2
     ar, ac = state.agent_pos[0], state.agent_pos[1]
-    scale = jnp.array([H, W], dtype=jnp.float32)
-    pos_norm = state.agent_pos.astype(jnp.float32) / scale
-    # goal vector points at the CURRENT target (top P12 subgoal if any, else the final goal)
-    rel_goal = (current_target(state) - state.agent_pos).astype(jnp.float32) / scale
-    # KxK patch: pad grid with WALL and `known` with True (OOB = a known wall). Unknown -> -1.
-    # cell (i,j) -> (i+pad, j+pad), so a window centered at (i,j) starts at (i,j) in padded coords.
-    gpad = jnp.pad(state.grid, r, constant_values=WALL)
-    kpad = jnp.pad(state.known, r, constant_values=True)
-    gp = lax.dynamic_slice(gpad, (ar, ac), (K, K)).astype(jnp.float32)
-    kp = lax.dynamic_slice(kpad, (ar, ac), (K, K))
-    patch = jnp.where(kp, gp, -1.0)
-    budget = jnp.array([state.energy / cfg.b0], dtype=jnp.float32)
-    # memory: cursor-selected waypoint as a relative vector (zeroed if no memory), + have-memory flag
-    sel_pos, has_mem = selected_waypoint(state, cfg.memory_k)
-    mem_rel = jnp.where(has_mem, (sel_pos - state.agent_pos).astype(jnp.float32) / scale, 0.0)
-    mem_feat = jnp.concatenate([mem_rel, jnp.array([has_mem], dtype=jnp.float32)])
-    # search progress: has the P3/P4 frontier discovered the goal yet?
+    scale = jnp.array([H, W], jnp.float32)
+    pos = state.agent_pos.astype(jnp.float32) / scale
+    rel_goal = (state.goal_pos - state.agent_pos).astype(jnp.float32) / scale
+    budget = jnp.array([state.energy / cfg.b0], jnp.float32)
+    frac_known = jnp.array([state.known.mean()], jnp.float32)
+    plan_found = jnp.array([state.plan_found.astype(jnp.float32)])
+    algo_oh = jax.nn.one_hot(jnp.clip(state.last_algo, 0, 2), 3) * (state.last_algo >= 0).astype(jnp.float32)
+    rd = state.route_dir[ar, ac]
+    on_route = jnp.array([(rd >= 0).astype(jnp.float32)])
+    rd_oh = jax.nn.one_hot(jnp.maximum(rd, 0), 4) * (rd >= 0).astype(jnp.float32)
     gr, gc = state.goal_pos[0], state.goal_pos[1]
-    goal_found = (state.frontier[gr, gc] | state.visited[gr, gc]).astype(jnp.float32)
-    # accumulated egocentric occupancy crop: {-1 unknown, 0 free, 1 wall}; OOB padded as known wall.
+    goal_known = jnp.array([state.known[gr, gc].astype(jnp.float32)])
     occ_full = jnp.where(state.known, (state.grid == WALL).astype(jnp.float32), -1.0)
-    occ_pad = jnp.pad(occ_full, rr, constant_values=1.0)
-    occ = lax.dynamic_slice(occ_pad, (ar, ac), (M, M))
-    frac_known = jnp.array([state.known.mean()], dtype=jnp.float32)
-    goal_known = jnp.array([state.known[gr, gc]], dtype=jnp.float32)
-    # primitive history: last L executed primitives as recent-first one-hot; -1 (empty) -> zero row
-    hist = jax.nn.one_hot(state.prim_history, _N_PRIMITIVES).reshape(-1)
-    # P10 Scout Fork lookahead summary: did a virtual greedy walk reach the goal, and how close.
-    scout = jnp.array([state.scout_reached, state.scout_dist], dtype=jnp.float32)
-    return jnp.concatenate([pos_norm, rel_goal, patch.reshape(-1), budget, mem_feat,
-                            jnp.array([goal_found]), occ.reshape(-1), hist,
-                            frac_known, goal_known, scout])
+    occ = lax.dynamic_slice(jnp.pad(occ_full, rr, constant_values=1.0), (ar, ac), (M, M))
+    # local TERRAIN cost, normalised to [0,1] (unknown -> -1): the agent must see where the ground is
+    # expensive to decide whether a careful (A*) route is worth paying for.
+    scale_t = max(float(cfg.terrain_cost), 1.0)
+    terr_full = jnp.where(state.known, state.terrain / scale_t, -1.0)
+    terr = lax.dynamic_slice(jnp.pad(terr_full, rr, constant_values=1.0), (ar, ac), (M, M))
+    return jnp.concatenate([pos, rel_goal, budget, frac_known, plan_found, algo_oh, on_route,
+                            rd_oh, goal_known, occ.reshape(-1), terr.reshape(-1)])

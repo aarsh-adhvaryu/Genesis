@@ -1,38 +1,23 @@
-"""generate.py — parameterized, SOLVABLE-BY-CONSTRUCTION grid generation (topology families).
+"""generate.py - random maps that are always solvable.
 
-The guarantee we need: the agent can always reach the goal. We get it not by checking maps after
-the fact, but by *constructing* them so it holds. The key kernel is a BFS flood-fill from the goal
-that computes R* = the set of all cells that can reach the goal through open space; we then place
-the agent only inside R*. Agent in R*  ==>  a path exists, by definition. This invariant is
-independent of HOW the walls were proposed, so every topology family below inherits it for free.
+We do not check maps after building them; we build them so that a route must exist. A flood fill from
+the goal finds R*, every cell that can reach the goal through open space, and the robot is placed
+inside R*. That holds whatever the walls look like, so every map family below gets it for free.
 
-Flood-fill as set-growth (4-connectivity):
+Flood fill, one ring at a time (4-connected):
     R_0     = {goal}
-    R_{t+1} = R_t  ∪  ( N(R_t) ∩ Free )          N = up/down/left/right dilation
-Converges to the goal's connected free component in <= H*W iterations (worst case: a snake corridor
-through every cell). A fixed H*W-iteration lax.fori_loop is therefore both sufficient and jittable.
-This same flood-fill kernel is reused as P3's inner loop (graph node expansion).
+    R_{t+1} = (R_t + its neighbours) restricted to free cells
+It is finished after at most height * width rounds (one long corridor through every cell).
 
-Topology families (Phase A.1, publication plan) — selected by GenParams.topology:
-  0 RANDOM : each interior cell is wall with prob `wall_density` (the original generator).
-  1 ROOMS  : an n×n grid of rooms. Wall lines at rows/cols  L_i = floor(i*(H-1)/n), i=1..n-1;
-             each room-pair boundary segment gets a 1-cell door at a uniform offset with prob
-             `door_prob` (doors can be withheld — solvability still holds via R* placement).
-  2 MAZE   : binary-tree maze (chosen over recursive division: recursion doesn't jit; this is
-             one vectorized random bitmap). Passage nodes at odd (r,c); every node carves ONE
-             wall — up with prob `maze_bias`, else left (top row must carve left, left column
-             must carve up, origin carves nothing). Each node except the origin adds exactly one
-             connection  =>  passages form a spanning tree: a PERFECT maze (connected, loop-free).
+Map families (GenParams.topology):
+  0 RANDOM : each interior cell is a wall with probability `wall_density`.
+  1 ROOMS  : an n x n grid of rooms. Each shared wall gets a one-cell door with prob. `door_prob`.
+  2 MAZE   : a binary-tree maze. Every node at an odd (row, col) opens one wall, up or left, so the
+             passages form a tree: everything is connected and there are no loops.
+  3 COMB   : a corridor with dead-end teeth. Heading straight for the goal leads into a dead end.
 
-Braiding (shared post-pass, the plan's dead-end/loop-density knob): a dead end is a free cell with
-<=1 free neighbor. With prob `braid_p` it knocks through one eligible adjacent wall — eligible =
-wall at 1 step AND free at 2 steps, so the opening always joins two passages (creating a loop) and
-can never breach the border (2 steps past a border wall is out of bounds = never free).
-
-GenParams is the future PAIRED adversary's action space: the adversary will OUTPUT these numbers
-instead of the domain-randomization sampler drawing them from cfg ranges.
-
-Cell encoding (int8): 0 empty, 1 wall, 2 goal.  Positions are (row, col) int32.
+Braiding (all families) opens a dead end into a loop with probability `braid_p`. It only removes a
+wall that has free space right behind it, so it can never break the outer border.
 """
 
 from __future__ import annotations
@@ -45,10 +30,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from genesis.config import EnvConfig
-from genesis.state import SearchState
-
-WALL = jnp.int8(1)
-GOAL = jnp.int8(2)
+from genesis.grid import GOAL, WALL
 
 # Topology family ids (GenParams.topology)
 TOPO_RANDOM, TOPO_ROOMS, TOPO_MAZE, TOPO_COMB = 0, 1, 2, 3
@@ -59,19 +41,25 @@ _MAX_ROOMS = 4  # static unroll bound for the rooms builder (cfg.n_rooms_max mus
 _DIRS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 
 
+@chex.dataclass
+class GridMap:
+    """A finished map, before the robot has done anything."""
+
+    grid: jax.Array       # (H, W) int8: 0 empty, 1 wall, 2 goal
+    agent_pos: jax.Array  # (2,) int32
+    goal_pos: jax.Array   # (2,) int32
+    known: jax.Array      # (H, W) bool: cells seen from the start position (all True without fog)
+
+
 @chex.dataclass(frozen=True)
 class GenParams:
-    """One point in map-generation space — the adversary's future action space.
+    """The settings of one map. All fields are JAX scalars, so a batch of them can be vmapped."""
 
-    All fields are traced JAX scalars, so a batch of GenParams vmaps like any pytree.
-    topology selects the family; the knobs each family reads are documented per field.
-    """
-
-    topology: jax.Array      # int32 in {0 random, 1 rooms, 2 maze}
+    topology: jax.Array      # int32: 0 random, 1 rooms, 2 maze, 3 comb
     wall_density: jax.Array  # f32 [0,1)   RANDOM: P(interior cell is wall)
     n_rooms: jax.Array       # int32 2..4  ROOMS : rooms per side (n×n grid)
     door_prob: jax.Array     # f32 [0,1]   ROOMS : P(door punched per room-pair boundary)
-    maze_bias: jax.Array     # f32 (0,1)   MAZE  : P(node carves up) vs left — corridor texture
+    maze_bias: jax.Array     # f32 (0,1)   MAZE  : P(node carves up) vs left - corridor texture
     braid_p: jax.Array       # f32 [0,1]   ALL   : P(dead end opened into a loop)
 
 
@@ -83,7 +71,7 @@ def make_gen_params(
     maze_bias: float = 0.5,
     braid_p: float = 0.0,
 ) -> GenParams:
-    """Explicit GenParams from Python scalars (tests, eval maps, hand-designed levels)."""
+    """GenParams from plain Python numbers (for tests and hand-made maps)."""
     return GenParams(
         topology=jnp.int32(topology),
         wall_density=jnp.float32(wall_density),
@@ -95,11 +83,7 @@ def make_gen_params(
 
 
 def sample_gen_params(key: jax.Array, cfg: EnvConfig) -> GenParams:
-    """Domain-randomization sampler: family uniform over cfg.topologies, knobs from cfg ranges.
-
-    cfg.topologies is the train-time family set — Exp C holds classes out by shrinking it.
-    In Stage 6 the PAIRED adversary replaces this sampler and emits GenParams directly.
-    """
+    """Draw a family uniformly from cfg.topologies and its settings from the cfg ranges."""
     k_t, k_d, k_n, k_door, k_bias, k_braid = jax.random.split(key, 6)
     choices = jnp.array(cfg.topologies, dtype=jnp.int32)
     return GenParams(
@@ -131,22 +115,15 @@ def _shift(a: jax.Array, dr: int, dc: int) -> jax.Array:
 
 
 def _neighbors(R: jax.Array) -> jax.Array:
-    """N(R): 4-neighborhood dilation via non-wrapping shifts (no jnp.roll — that wraps edges)."""
+    """N(R): 4-neighborhood dilation via non-wrapping shifts (no jnp.roll - that wraps edges)."""
     return (
         _shift(R, -1, 0) | _shift(R, 1, 0) | _shift(R, 0, -1) | _shift(R, 0, 1)
     )
 
 
 def reveal_disc(known: jax.Array, center: jax.Array, radius: int, cfg: EnvConfig) -> jax.Array:
-    """Fog reveal (Phase A.2): mark every cell within Chebyshev radius of `center` as known.
-
-        known' = known ∪ { c : max(|c_r − center_r|, |c_c − center_c|) ≤ radius }
-
-    Chebyshev (square) disc to match the square obs patch; `radius` is a static Python int (from
-    cfg), `center` is traced. No line-of-sight: walls inside the square are revealed too (a cheap,
-    vectorized simplification — ray-casting is deferred). Used for both the per-step passive sensor
-    and P8's larger active burst.
-    """
+    """Mark every cell within `radius` of `center` as known. The area is a square (Chebyshev
+    distance), and walls do not block the view."""
     rows = jnp.arange(cfg.height)[:, None]
     cols = jnp.arange(cfg.width)[None, :]
     cheb = jnp.maximum(jnp.abs(rows - center[0]), jnp.abs(cols - center[1]))
@@ -154,13 +131,10 @@ def reveal_disc(known: jax.Array, center: jax.Array, radius: int, cfg: EnvConfig
 
 
 def flood_fill_reachable(free: jax.Array, goal_pos: jax.Array, cfg: EnvConfig) -> jax.Array:
-    """R* — boolean (H,W) mask of cells that can reach `goal_pos` through `free` cells.
+    """R*: (H, W) mask of the cells that can reach `goal_pos` through `free` cells.
 
-    Implements R_{t+1} = (R_t ∪ N(R_t)) ∩ Free for `iters` iterations. The exact convergence bound
-    is H*W (a snake through every cell), but that is O((H*W)^2) and dominates large-map resets. For
-    big maps set `cfg.floodfill_iters` to a generous multiple of the perimeter (e.g. 4*(H+W)):
-    capping only SHRINKS the reachable set (a subset of the true R*), so every placed agent is still
-    reachable — solvability is preserved, only the maximum agent↔goal path distance is bounded.
+    The exact round count, H * W, is very slow on large maps, so `cfg.floodfill_iters` can cap it. A
+    cap only makes R* smaller, so the robot is still always placed somewhere it can reach the goal.
     """
     H, W = cfg.height, cfg.width
     iters = H * W if cfg.floodfill_iters <= 0 else min(cfg.floodfill_iters, H * W)
@@ -174,7 +148,7 @@ def flood_fill_reachable(free: jax.Array, goal_pos: jax.Array, cfg: EnvConfig) -
 
 
 def _sample_true_cell(key: jax.Array, mask: jax.Array, cfg: EnvConfig) -> jax.Array:
-    """Uniformly sample one True cell of `mask` as (row, col) — Gumbel-max over a flat masked field.
+    """Uniformly sample one True cell of `mask` as (row, col) - Gumbel-max over a flat masked field.
 
     argmax(gumbel) over equal logits = a uniform draw; False cells get -inf so they're never picked.
     Fully static-shape (jit/vmap safe): no boolean indexing, no dynamic sizes.
@@ -189,7 +163,7 @@ def _sample_true_cell(key: jax.Array, mask: jax.Array, cfg: EnvConfig) -> jax.Ar
 
 # --------------------------------------------------------------------------- topology families
 def _walls_random(key: jax.Array, p: GenParams, cfg: EnvConfig) -> jax.Array:
-    """RANDOM: iid interior walls — wall[r,c] ~ Bernoulli(wall_density)."""
+    """RANDOM: iid interior walls - wall[r,c] ~ Bernoulli(wall_density)."""
     return jax.random.uniform(key, (cfg.height, cfg.width)) < p.wall_density
 
 
@@ -197,7 +171,7 @@ def _walls_rooms(key: jax.Array, p: GenParams, cfg: EnvConfig) -> jax.Array:
     """ROOMS: n×n room grid. Lines at L_i = floor(i*(size-1)/n); one door per boundary segment.
 
     n = p.n_rooms is TRACED, so we unroll to the static bound _MAX_ROOMS and gate every line/door
-    with (i < n) — inactive iterations are branchless no-ops. Door offsets are uniform over the
+    with (i < n) - inactive iterations are branchless no-ops. Door offsets are uniform over the
     segment INTERIOR (L_j+1 .. L_{j+1}-1), which by construction excludes crossing wall lines.
     """
     H, W = cfg.height, cfg.width
@@ -287,7 +261,7 @@ def _walls_comb(key: jax.Array, p: GenParams, cfg: EnvConfig) -> jax.Array:
 def _braid(key: jax.Array, walls: jax.Array, p: GenParams, cfg: EnvConfig) -> jax.Array:
     """Dead-end removal: dead end (free, <=1 free neighbor) opens one eligible wall w.p. braid_p.
 
-    Eligible direction k: wall at 1 step AND free at 2 steps — the opening joins two passages
+    Eligible direction k: wall at 1 step AND free at 2 steps - the opening joins two passages
     (dead end -> loop). Reading past the border is False, so the border is never breached.
     braid_p is the plan's loop-density knob; (1 - braid_p) preserves dead-end density.
     """
@@ -314,8 +288,8 @@ def _braid(key: jax.Array, walls: jax.Array, p: GenParams, cfg: EnvConfig) -> ja
 
 
 # --------------------------------------------------------------------------- build pipeline
-def build_from_params(key: jax.Array, params: GenParams, cfg: EnvConfig) -> SearchState:
-    """Construct one solvable SearchState from an explicit GenParams (the adversary entry point).
+def build_from_params(key: jax.Array, params: GenParams, cfg: EnvConfig) -> GridMap:
+    """Build one solvable map from explicit settings.
 
     Pipeline: family walls (lax.switch on topology) -> border -> braid -> goal/agent placement.
     Solvability holds for ANY wall proposal because the agent is sampled from R* (flood fill).
@@ -336,8 +310,8 @@ def build_from_params(key: jax.Array, params: GenParams, cfg: EnvConfig) -> Sear
     return _finish(k_finish, walls, cfg)
 
 
-def _finish(key: jax.Array, walls: jax.Array, cfg: EnvConfig) -> SearchState:
-    """Shared tail: goal on a free cell, R* flood fill, agent inside R*, state assembly."""
+def _finish(key: jax.Array, walls: jax.Array, cfg: EnvConfig) -> GridMap:
+    """Place the goal on a free cell and the robot inside R*, then work out what it can see."""
     H, W = cfg.height, cfg.width
     k_goal, k_agent = jax.random.split(key, 2)
     free = ~walls
@@ -365,38 +339,27 @@ def _finish(key: jax.Array, walls: jax.Array, cfg: EnvConfig) -> SearchState:
     else:
         known = jnp.ones((H, W), dtype=bool)
 
-    return SearchState(
-        grid=grid,
-        agent_pos=agent_pos,
-        goal_pos=goal_pos,
-        visit_counts=jnp.zeros((H, W), dtype=jnp.int32),
-        energy=jnp.float32(cfg.b0),          # start each episode with the full budget B0
-        memory_buffer=-jnp.ones((cfg.memory_k, 2), dtype=jnp.int32),  # empty (FIFO ring)
-        mem_head=jnp.int32(0),
-        mem_count=jnp.int32(0),
-        mem_cursor=jnp.int32(0),
-        heading=jnp.int32(0),               # face "up" initially (P2 wall-follow updates it)
-        goal_stack=-jnp.ones((cfg.goal_stack_size, 2), dtype=jnp.int32),  # no subgoals
-        goal_depth=jnp.int32(0),            # 0 = target the final goal
-        # seed the abstract search at the agent (P3/P4 grow it; agent itself is unaffected)
-        frontier=jnp.zeros((H, W), dtype=bool).at[agent_pos[0], agent_pos[1]].set(True),
-        visited=jnp.zeros((H, W), dtype=bool),
-        g_cost=jnp.full((H, W), jnp.inf, dtype=jnp.float32).at[agent_pos[0], agent_pos[1]].set(0.0),
-        known=known,
-        scout_reached=jnp.bool_(False),      # no scout run yet
-        scout_dist=jnp.float32(1.0),         # uninformative until P10 is called
-        prim_history=-jnp.ones((cfg.history_len,), dtype=jnp.int32),  # empty (recent-first)
-        step_count=jnp.int32(0),
-        done=jnp.bool_(False),
-        key=key,
-    )
+    return GridMap(grid=grid, agent_pos=agent_pos, goal_pos=goal_pos, known=known)
 
 
-def generate(key: jax.Array, cfg: EnvConfig) -> SearchState:
-    """Production entry point: DR-sample GenParams from cfg ranges, build a solvable map.
-
-    Split discipline: key -> (k_params, k_build), so experiments can re-derive an episode's
-    GenParams from its reset key via sample_gen_params(k_params, cfg).
-    """
+def generate(key: jax.Array, cfg: EnvConfig) -> GridMap:
+    """Draw random settings from the cfg ranges and build a solvable map."""
     k_params, k_build = jax.random.split(key, 2)
     return build_from_params(k_build, sample_gen_params(k_params, cfg), cfg)
+
+
+def make_terrain(key: jax.Array, cfg: EnvConfig) -> jax.Array:
+    """(H, W) walking-cost multiplier: 1.0 on normal ground, `terrain_cost` on rough patches.
+
+    Rough ground comes in patches of about `terrain_block` cells, so avoiding it takes a real detour.
+    How much of the map is rough is drawn per map: some maps are clean, some are very rough.
+    """
+    H, W = cfg.height, cfg.width
+    if not cfg.terrain_enabled:
+        return jnp.ones((H, W), jnp.float32)
+    k_frac, k_field = jax.random.split(key)
+    frac = jax.random.uniform(k_frac, (), minval=cfg.terrain_frac_min, maxval=cfg.terrain_frac_max)
+    b = cfg.terrain_block
+    coarse = jax.random.uniform(k_field, (H // b + 1, W // b + 1))
+    upsampled = jnp.repeat(jnp.repeat(coarse, b, axis=0), b, axis=1)[:H, :W]
+    return jnp.where(upsampled < frac, jnp.float32(cfg.terrain_cost), jnp.float32(1.0))

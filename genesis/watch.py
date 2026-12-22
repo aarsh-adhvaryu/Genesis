@@ -1,22 +1,11 @@
-"""watch.py — LIVE browser dashboard for a training run. No files pile up, no wandb.
+"""watch.py - live browser dashboard for a training run.
 
-Start it in a second terminal while PAIRED (or any run) trains; it reads the checkpoint that
-training overwrites every few iters and shows, in your browser:
+    python -m genesis.watch runs/32/ckpt --fog        then open http://localhost:8000
 
-  - THREE simultaneous episode replays (the most informative of a fresh batch: solved far-start
-    runs and the longest struggle), each playing to the end before its next episode loads;
-  - the live learning curve;
-  - PRIMITIVE ANALYTICS recomputed every couple of minutes over a fresh 96-episode eval batch:
-    usage bars, solved-vs-failed strategy split, never-used primitives, per-episode diversity;
-  - the run status line: iter, success, regret, and how many parallel envs training uses.
-
-Everything renders in memory off the checkpoint — nothing is written to disk. A single background
-worker keeps the caches warm, so page requests are instant; expect ~1 minute after startup for the
-first render (jit compile).
-
-  python -m genesis.watch                                   # defaults to runs/paired/protag_ckpt
-  python -m genesis.watch runs/paired/protag_ckpt --fog
-  python -m genesis.watch ... --host 0.0.0.0                # reachable from other devices on wifi
+Start it in a second terminal while training runs. It reads the checkpoint that training keeps
+overwriting and shows three episode replays, the learning curve, and how often each action is used on
+new maps, split into solved and failed episodes. It writes nothing to disk. The first picture takes
+about a minute because JAX has to compile.
 """
 
 from __future__ import annotations
@@ -30,61 +19,44 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
-from genesis.instrument import collect_primitive_episodes, load_checkpoint
+from genesis.env import ACTION_NAMES, N_ACTIONS, reset, step
 from genesis.render import episode_gif_bytes
-from genesis.visualize import _cfg_from_meta, rollout_states
-
-PRIM_NAMES = ["P0 Idle", "P1 Motor", "P2 WallFollow", "P3 A*Expand", "P4 RRT", "P5 Gradient",
-              "P6 MemWrite", "P7 MemRead", "P8 SensorBurst", "P9 Backtrack", "P10 Scout",
-              "P11 CommitPath", "P12 Subgoal"]
-PRIM_NAMES_V2 = ["Idle", "Plan-A*", "Plan-Dijkstra", "Plan-Greedy", "Follow", "Sense"]
+from genesis.runs import load_checkpoint
+from genesis.train import greedy_action
 
 
-# ---- v2 (portfolio) rollout + analytics (used when the checkpoint's meta has v2=True) ----
-def _greedy_v2(net, norm, state, cfg):
-    import jax.numpy as jnp
-    from genesis.normalizer import normalize
-    from genesis.portfolio_env import action_mask_v2, obs_v2
-    pl, _, _ = net(normalize(norm, obs_v2(state, cfg)))
-    pl = jnp.where(action_mask_v2(state, cfg), pl, -1e9)
-    return jnp.argmax(pl).astype(jnp.int32)
-
-
-def _rollout_states_v2(net, norm, cfg, key):
-    """One greedy v2 episode -> (list of PortfolioState per step, reached)."""
-    import jax.numpy as jnp
-    from genesis.portfolio_env import reset_v2, step_v2
-    step = jax.jit(step_v2, static_argnums=2)
-    act = jax.jit(_greedy_v2, static_argnums=3)
-    state = reset_v2(key, cfg)
-    states, reached = [state], bool(jnp.all(state.agent_pos == state.goal_pos))
+def _rollout_states(net, norm, cfg, key):
+    """One episode with the controller's best actions -> (the state at every step, solved)."""
+    jit_step = jax.jit(step, static_argnums=2)
+    act = jax.jit(greedy_action, static_argnums=2)
+    state = jax.jit(reset, static_argnums=1)(key, cfg)
+    states, solved = [state], bool(jnp.all(state.agent_pos == state.goal_pos))
     for _ in range(cfg.max_steps):
-        if reached:
+        if solved:
             break
-        a = act(net, norm, state, cfg)
-        state, r, done = step(state, a, cfg)
+        state, reward, done = jit_step(state, act(net, state, cfg, norm), cfg)
         states.append(state)
         if bool(done):
-            reached = bool(r > 0)
+            solved = bool(reward > 0)
             break
-    return states, reached
+    return states, solved
 
 
-def _collect_prims_v2(net, norm, cfg, key, n_eps):
-    """(T,N) action / done / reward arrays over n_eps greedy v2 episodes (for the usage panel)."""
-    import jax.numpy as jnp
-    from genesis.portfolio_env import reset_v2, step_v2
-    states = jax.vmap(reset_v2, in_axes=(0, None))(jax.random.split(key, n_eps), cfg)
+def _collect_actions(net, norm, cfg, key, n_episodes):
+    """(T, N) arrays of action, done and reward over `n_episodes` new maps."""
+    states = jax.vmap(reset, in_axes=(0, None))(jax.random.split(key, n_episodes), cfg)
 
     def body(states, _):
-        acts = jax.vmap(lambda s: _greedy_v2(net, norm, s, cfg))(states)
-        states, rew, done = jax.vmap(step_v2, in_axes=(0, 0, None))(states, acts, cfg)
-        return states, (acts, done, rew)
+        actions = jax.vmap(greedy_action, in_axes=(None, 0, None, None))(net, states, cfg, norm)
+        states, reward, done = jax.vmap(step, in_axes=(0, 0, None))(states, actions, cfg)
+        return states, (actions, done, reward)
 
-    _, (acts, done, rew) = jax.lax.scan(body, states, None, length=cfg.max_steps)
-    return acts, done, rew
+    _, out = jax.lax.scan(body, states, None, length=cfg.max_steps)
+    return out
+
 
 _PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GENESIS — live</title>
 <style>
@@ -103,7 +75,7 @@ _PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GENESIS — l
  .split{font-size:12px;color:#bcd;text-align:left;margin-top:8px;line-height:1.5}
  .warn{color:#e0b060}
 </style></head><body>
- <h1>GENESIS — watching the bot</h1>
+ <h1>GENESIS</h1>
  <div class="sub">__CKPT__ · replays play to the end · analytics over a fresh eval batch · first render ~1 min</div>
  <div id="status">connecting…</div>
  <div class="row" id="eps">
@@ -113,7 +85,7 @@ _PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GENESIS — l
  </div>
  <div class="row">
    <div class="card"><h3>learning curve</h3><img id="cv" width="420" height="315"></div>
-   <div class="card"><h3>primitive usage (fresh eval batch)</h3><div class="bars" id="bars">computing…</div>
+   <div class="card"><h3>action usage (fresh eval batch)</h3><div class="bars" id="bars">computing…</div>
      <div class="split" id="split"></div></div>
  </div>
 <script>
@@ -141,16 +113,15 @@ _PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GENESIS — l
  function refreshMeta(){
    document.getElementById('cv').src=bust('/curve.png');
    fetch(bust('/status')).then(r=>r.json()).then(d=>{
-     const regret = d.regret!=null ? ' · mean regret <span class=k>'+d.regret.toFixed(2)+'</span>' : '';
      const lr = d.lr!=null ? ' · lr <span class=k>'+d.lr.toExponential(2)+'</span>' : '';
      const ent = d.entropy!=null ? ' · entropy <span class=k>'+d.entropy.toFixed(2)+'</span>' : '';
      document.getElementById('status').innerHTML =
-       'iter <span class=k>'+(d.update??'—')+'</span> · success <span class=k>'+
-       (d.success!=null?(100*d.success).toFixed(1)+'%':'—')+'</span>'+regret+lr+ent+
+       'update <span class=k>'+(d.update??'—')+'</span> · success <span class=k>'+
+       (d.success!=null?(100*d.success).toFixed(1)+'%':'—')+'</span>'+lr+ent+
        ' · envs <span class=k>'+(d.n_envs??'—')+'</span> · eval batch <span class=k>'+
        (d.eval_eps??'—')+'</span>';
    }).catch(()=>{document.getElementById('status').innerText='waiting for a checkpoint…';});
-   fetch(bust('/prims')).then(r=>r.json()).then(d=>{
+   fetch(bust('/actions')).then(r=>r.json()).then(d=>{
      if(!d.usage) return;
      let h='';
      for(const [nm,pc] of d.usage){
@@ -160,7 +131,7 @@ _PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GENESIS — l
      document.getElementById('bars').innerHTML=h;
      let s='<b>'+d.n_eps+' fresh episodes · solved '+d.solved+' ('+(100*d.success_rate).toFixed(0)+'%)</b><br>';
      s+='SOLVED top: '+d.solved_top+'<br>FAILED top: '+d.failed_top+'<br>';
-     s+='distinct primitives/episode: mean '+d.diversity_mean.toFixed(1)+' · ≥3 in '+(100*d.diversity_ge3).toFixed(0)+'% of episodes<br>';
+     s+='distinct actions/episode: mean '+d.diversity_mean.toFixed(1)+' · ≥3 in '+(100*d.diversity_ge3).toFixed(0)+'% of episodes<br>';
      if(d.never.length) s+='<span class=warn>never used: '+d.never.join(', ')+'</span>';
      document.getElementById('split').innerHTML=s;
    }).catch(()=>{});
@@ -171,21 +142,20 @@ _PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>GENESIS — l
 
 
 class _Live:
-    """Single background worker keeps caches (episode gifs, primitive stats) warm off the latest
+    """Single background worker keeps caches (episode gifs, action stats) warm off the latest
     checkpoint; HTTP requests only ever read caches, so they return instantly."""
 
-    def __init__(self, ckpt, fog, *, n_show=3, prims_every=150, prim_eps=96):
+    def __init__(self, ckpt, fog, *, n_show=3, actions_every=150, action_eps=96):
         self.ckpt, self.fog = ckpt, fog
-        self.n_show, self.prims_every, self.prim_eps = n_show, prims_every, prim_eps
+        self.n_show, self.actions_every, self.action_eps = n_show, actions_every, action_eps
         self.metrics = os.path.join(os.path.dirname(ckpt.rstrip("/")), "metrics.jsonl")
         self.run_cfg = os.path.join(os.path.dirname(ckpt.rstrip("/")), "config.json")
         self._mtime = None
         self._net = self._norm = self._cfg = self._meta = None
-        self._v2 = False
         self._cache_lock = threading.Lock()
         self._episodes = []          # [(gif_bytes, playback_ms, ascii_title), ...]
-        self._prims = None           # analytics dict (JSON-ready)
-        self._prims_t = 0.0
+        self._actions = None           # analytics dict (JSON-ready)
+        self._actions_t = 0.0
 
     # ------------------------------------------------------------------ checkpoint + worker
     def _maybe_reload(self):
@@ -194,17 +164,7 @@ class _Live:
             return False
         mt = os.path.getmtime(p)
         if mt != self._mtime:
-            is_v2 = False
-            mp = os.path.join(self.ckpt, "meta.json")
-            if os.path.exists(mp):
-                is_v2 = bool(json.load(open(mp)).get("v2", False))
-            if is_v2:
-                from genesis.train_v2 import load_v2_checkpoint
-                self._net, self._norm, self._meta, self._cfg = load_v2_checkpoint(self.ckpt)
-            else:
-                self._net, self._norm, self._meta = load_checkpoint(self.ckpt)
-                self._cfg = _cfg_from_meta(self._meta)
-            self._v2 = is_v2
+            self._net, self._norm, self._meta, self._cfg = load_checkpoint(self.ckpt)
             self._mtime = mt
         return True
 
@@ -218,11 +178,11 @@ class _Live:
                     eps = self._render_episode_set()
                     with self._cache_lock:
                         self._episodes = eps
-                    if time.time() - self._prims_t > self.prims_every:
-                        stats = self._prim_stats()
+                    if time.time() - self._actions_t > self.actions_every:
+                        stats = self._action_stats()
                         with self._cache_lock:
-                            self._prims = stats
-                        self._prims_t = time.time()
+                            self._actions = stats
+                        self._actions_t = time.time()
                 time.sleep(2)
             except Exception as e:  # keep the dashboard alive through transient errors
                 print(f"[watch] worker error: {type(e).__name__}: {e}")
@@ -230,13 +190,12 @@ class _Live:
 
     # ------------------------------------------------------------------ episode replays
     def _render_episode_set(self):
-        """Roll 6 fresh mazes, rank by how informative they are, render the top n_show as GIFs."""
+        """Roll 6 new maps, rank by how informative they are, render the top n_show as GIFs."""
         base = int(time.time() * 1000) & 0x7fffffff
-        roll = _rollout_states_v2 if self._v2 else rollout_states
         cands = []
         for t in range(6):
-            states, reached = roll(self._net, self._norm, self._cfg,
-                                   jax.random.PRNGKey((base + t) & 0x7fffffff))
+            states, reached = _rollout_states(self._net, self._norm, self._cfg,
+                                              jax.random.PRNGKey((base + t) & 0x7fffffff))
             s0 = states[0]
             dist = int(abs(s0.agent_pos[0] - s0.goal_pos[0]) + abs(s0.agent_pos[1] - s0.goal_pos[1]))
             # informative = solved after a real journey; then long struggles; then the rest
@@ -254,40 +213,33 @@ class _Live:
             out.append((gif, ms, title))
         return out
 
-    # ------------------------------------------------------------------ primitive analytics
-    def _prim_stats(self):
+    # ------------------------------------------------------------------ action usage
+    def _action_stats(self):
         """Fresh greedy eval batch -> usage %, solved/failed split, diversity, never-used."""
         key = jax.random.PRNGKey(int(time.time()) & 0x7fffffff)
-        names = PRIM_NAMES_V2 if self._v2 else PRIM_NAMES
-        n_prim = len(names)
-        if self._v2:
-            a, d, r = _collect_prims_v2(self._net, self._norm, self._cfg, key, self.prim_eps)
-            prim, done, rew = np.asarray(a), np.asarray(d), np.asarray(r)
-        else:
-            log = collect_primitive_episodes(self._net, self._cfg, self._norm, key,
-                                             n_episodes=self.prim_eps)
-            prim, done, rew = np.asarray(log.primitive), np.asarray(log.done), np.asarray(log.reward)
-        T, N = prim.shape
+        action, done, rew = (np.asarray(x) for x in _collect_actions(
+            self._net, self._norm, self._cfg, key, self.action_eps))
+        T, N = action.shape
         first_done = np.argmax(done, axis=0)
         first_done[~done.any(axis=0)] = T - 1
         active = np.arange(T)[:, None] <= first_done[None, :]
         solved = ((rew > 0) & done & active).any(axis=0)
 
-        counts = np.bincount(prim[active], minlength=n_prim)
+        counts = np.bincount(action[active], minlength=N_ACTIONS)
         total = max(int(counts.sum()), 1)
-        usage = [[names[i], 100.0 * counts[i] / total]
+        usage = [[ACTION_NAMES[i], 100.0 * counts[i] / total]
                  for i in np.argsort(-counts) if counts[i] > 0]
-        never = [names[i] for i in range(n_prim) if counts[i] == 0]
+        never = [ACTION_NAMES[i] for i in range(N_ACTIONS) if counts[i] == 0]
 
         def top_str(mask):
             if mask.sum() == 0:
                 return "-"
-            c = np.bincount(prim[:, mask][active[:, mask]], minlength=n_prim)
+            c = np.bincount(action[:, mask][active[:, mask]], minlength=N_ACTIONS)
             tot = max(int(c.sum()), 1)
-            return ", ".join(f"{names[i]} {100 * c[i] / tot:.0f}%"
+            return ", ".join(f"{ACTION_NAMES[i]} {100 * c[i] / tot:.0f}%"
                              for i in np.argsort(-c)[:4] if c[i] > 0)
 
-        div = np.array([len(np.unique(prim[active[:, j], j])) for j in range(N)])
+        div = np.array([len(np.unique(action[active[:, j], j])) for j in range(N)])
         return {
             "n_eps": int(N), "solved": int(solved.sum()), "success_rate": float(solved.mean()),
             "usage": usage, "never": never,
@@ -300,13 +252,13 @@ class _Live:
         with self._cache_lock:
             return self._episodes[i] if i < len(self._episodes) else None
 
-    def prims(self):
+    def actions(self):
         with self._cache_lock:
-            return self._prims
+            return self._actions
 
     def status(self):
         upd = self._meta.get("update") if self._meta else None
-        succ = reg = n_envs = None
+        succ = n_envs = None
         if os.path.exists(self.run_cfg):
             try:
                 n_envs = json.load(open(self.run_cfg)).get("n_envs")
@@ -316,15 +268,14 @@ class _Live:
         if os.path.exists(self.metrics):
             try:
                 last = json.loads(open(self.metrics).read().strip().splitlines()[-1])
-                succ = last.get("protag_success", last.get("greedy_success"))
-                reg = last.get("mean_regret")
+                succ = last.get("success")
                 lr = last.get("lr")
-                ent = last.get("entropy") or last.get("protag_entropy")
+                ent = last.get("entropy")
                 upd = last.get("step", upd)
             except Exception:
                 pass
-        return {"update": upd, "success": succ, "regret": reg, "lr": lr, "entropy": ent,
-                "n_envs": n_envs, "eval_eps": self.prim_eps}
+        return {"update": upd, "success": succ, "lr": lr, "entropy": ent,
+                "n_envs": n_envs, "eval_eps": self.action_eps}
 
     def curve_png(self):
         import matplotlib
@@ -335,16 +286,22 @@ class _Live:
             for line in open(self.metrics):
                 try:
                     d = json.loads(line)
-                    y = d.get("protag_success", d.get("greedy_success"))
+                    y = d.get("success")
                     if y is not None:
-                        xs.append(d.get("step", len(xs))); ys.append(100 * y)
+                        xs.append(d.get("step", len(xs)))
+                        ys.append(100 * y)
                 except Exception:
                     pass
         fig, ax = plt.subplots(figsize=(4.8, 3.5))
         ax.plot(xs, ys, "-o", color="#2ca02c", ms=3)
-        ax.set_xlabel("iter"); ax.set_ylabel("protagonist success %"); ax.set_ylim(0, 100)
-        ax.grid(alpha=0.3); fig.tight_layout()
-        buf = io.BytesIO(); fig.savefig(buf, format="png", dpi=90); plt.close(fig)
+        ax.set_xlabel("update")
+        ax.set_ylabel("success %")
+        ax.set_ylim(0, 100)
+        ax.grid(alpha=0.3)
+        fig.tight_layout()
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", dpi=90)
+        plt.close(fig)
         return buf.getvalue()
 
 
@@ -354,7 +311,8 @@ def _handler(live, every):
             pass
 
         def _send(self, body, ctype, headers=None, code=200):
-            self.send_response(code); self.send_header("Content-Type", ctype)
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
@@ -370,7 +328,8 @@ def _handler(live, every):
                 try:
                     i = int(path[len("/ep/"):-len(".gif")])
                 except ValueError:
-                    self._send(b"", "image/gif", code=404); return
+                    self._send(b"", "image/gif", code=404)
+                    return
                 ep = live.episode(i)
                 if ep is None:
                     self._send(b"", "image/gif", code=404)
@@ -380,20 +339,21 @@ def _handler(live, every):
                                {"X-Playback-Ms": str(ms), "X-Title": title})
             elif path == "/curve.png":
                 self._send(live.curve_png(), "image/png")
-            elif path == "/prims":
-                stats = live.prims()
+            elif path == "/actions":
+                stats = live.actions()
                 self._send(json.dumps(stats or {}).encode(), "application/json")
             elif path == "/status":
                 self._send(json.dumps(live.status()).encode(), "application/json")
             else:
-                self.send_response(404); self.end_headers()
+                self.send_response(404)
+                self.end_headers()
     return H
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("ckpt", nargs="?", default="runs/paired/protag_ckpt")
-    ap.add_argument("--fog", action="store_true")
+    ap.add_argument("ckpt", nargs="?", default="runs/32/ckpt")
+    ap.add_argument("--fog", action="store_true", help="draw only what the robot has seen")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--every", type=int, default=10, help="status/curve/analytics refresh seconds")

@@ -1,11 +1,11 @@
-"""normalizer.py — running mean/std observation normalizer (PureJaxRL-style).
+"""normalizer.py - running mean/std observation normalizer (PureJaxRL-style).
 
 The controller trains on much better-conditioned inputs if each obs feature is standardized to
 ~zero-mean/unit-variance. We keep running statistics over all observations seen in training and
 apply  obs_norm = clip((obs - mean)/sqrt(var + eps), -clip, clip).
 
 Stats are updated once per PPO iteration from that iteration's rollout observations using the
-parallel (Chan et al.) variance combine, so the update is exact and order-independent — not an
+parallel (Chan et al.) variance combine, so the update is exact and order-independent - not an
 EMA. The normalizer is a small pytree (NamedTuple), carried alongside the network and serialized
 into checkpoints so evaluation uses the same statistics as training.
 """

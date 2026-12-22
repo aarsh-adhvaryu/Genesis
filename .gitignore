@@ -1,4 +1,4 @@
-# Python virtual environment (large; recreated via setup_wsl.sh)
+# Python virtual environment
 .venv/
 
 # Byte-compiled / caches
@@ -8,7 +8,6 @@ __pycache__/
 .ruff_cache/
 
 # Experiment tracking / artifacts
-wandb/
 *.npz
 runs/
 

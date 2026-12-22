@@ -1,24 +1,17 @@
-"""portfolio.py — GENESIS v2: a portfolio of COMPLETE, budget-capped search algorithms.
+"""search.py - best-first search with a limit on how much it may think.
 
-One generic best-first-search kernel with a SWAPPABLE priority key gives the whole portfolio — the
-algorithms differ only in what they prioritise when they pop the frontier:
+One search loop gives three algorithms. They differ only in which open cell they expand next:
 
-    A*        f = g + h      (heuristic-guided; fast when h is honest, misled by traps)
-    Dijkstra  f = g          (uniform cost; optimal, heuristic-agnostic — wins where h lies)
-    Greedy    f = h          (cheapest, roughest; wins under a tight budget on easy maps)
+    A*        f = g + h   cost so far + estimated cost to go
+    Dijkstra  f = g       cost so far only; optimal, but looks in every direction
+    Greedy    f = h       estimate only; expands little, but the route can be poor
 
-`h` is the Manhattan distance to the goal. Every call runs at most `budget` node expansions over a
-`passable` mask (the caller decides: the true grid, or the fog-known map with unknown=passable), so a
-Plan is a *resource-bounded* search — under a tight budget it returns a PARTIAL result, which is the
-whole point of the resource-rational regime. The kernel is fully JAX-native (fixed-shape scan, no
-Python loops in the hot path) so it vmaps across a batch of environments.
+`h` is the Manhattan distance to the goal. A call expands at most `budget` cells, so with a small
+budget it can return without having reached the goal.
 
-Output is a followable route: `came_from` (each cell's step back toward the start) is reconstructed
-into `route_dir` (each cell's step FORWARD toward the goal), so a Follow primitive just reads
-route_dir[agent] and moves — no separate fragile commit step.
-
-Cell encoding is handled by the caller; here `passable[r,c]` is True where the search may travel.
-Directions use env.DELTAS order: 0 up, 1 down, 2 left, 3 right.
+The result is a route field: `route_dir[cell]` is the direction to step from that cell, so following
+a plan is just reading the direction under the robot. Everything has a fixed shape and runs in
+`lax.scan`, so it can be vmapped over many worlds.
 """
 
 from __future__ import annotations
@@ -30,11 +23,9 @@ import jax.numpy as jnp
 from jax import lax
 
 from genesis.config import EnvConfig
-from genesis.env import DELTAS
+from genesis.grid import DELTAS
 
-# priority modes (the ONLY thing that differs between the portfolio's algorithms)
 ASTAR, DIJKSTRA, GREEDY = 0, 1, 2
-N_ALGOS = 3
 
 _REVERSE = jnp.array([1, 0, 3, 2], dtype=jnp.int32)   # up<->down, left<->right (DELTAS order)
 _INF = jnp.float32(1e9)
@@ -55,7 +46,7 @@ def _manhattan(goal: jax.Array, cfg: EnvConfig) -> jax.Array:
 
 
 def _priority(g: jax.Array, h: jax.Array, mode: int) -> jax.Array:
-    """f = g + h (A*), g (Dijkstra), or h (Greedy) — selected branchlessly by `mode` (traced)."""
+    """f = g + h (A*), g (Dijkstra), or h (Greedy) - selected branchlessly by `mode` (traced)."""
     return jnp.where(mode == DIJKSTRA, g, jnp.where(mode == GREEDY, h, g + h))
 
 
@@ -67,16 +58,15 @@ def best_first(passable: jax.Array, start: jax.Array, goal: jax.Array, mode, bud
     PlanResult with the cost field, parent field, a forward route field, and whether the goal was
     reached. `budget` is a static Python int (the scan length).
 
-    `terrain` (H,W, >=1) is the per-cell ENTRY cost; None => uniform 1.0. With weighted terrain the
-    algorithms separate: Dijkstra/A* minimise true walk cost (g accumulates terrain) and route AROUND
-    rough patches, while Greedy (f=h) ignores g entirely and drives straight through them — a cheap
-    plan that is expensive to WALK. Manhattan h stays admissible because terrain >= 1.
+    `terrain` (H, W) is the cost of ENTERING each cell (at least 1); None means 1 everywhere. A* and
+    Dijkstra route around expensive ground, while Greedy ignores it.
     """
     H, W = cfg.height, cfg.width
     h = _manhattan(goal, cfg)
     if terrain is None:
         terrain = jnp.ones((H, W), jnp.float32)
-    lo = jnp.array([0, 0]); hi = jnp.array([H - 1, W - 1])
+    lo = jnp.array([0, 0])
+    hi = jnp.array([H - 1, W - 1])
 
     g0 = jnp.full((H, W), _INF).at[start[0], start[1]].set(0.0)
     open0 = jnp.zeros((H, W), bool).at[start[0], start[1]].set(True)
@@ -122,7 +112,8 @@ def _reconstruct(came_from: jax.Array, start: jax.Array, goal: jax.Array, found:
     (i.e. parent -> c, toward the goal). Bounded by `budget` (a path can't be longer than #expansions).
     """
     H, W = cfg.height, cfg.width
-    lo = jnp.array([0, 0]); hi = jnp.array([H - 1, W - 1])
+    lo = jnp.array([0, 0])
+    hi = jnp.array([H - 1, W - 1])
     route0 = -jnp.ones((H, W), jnp.int32)
 
     def step(carry, _):
@@ -143,10 +134,11 @@ def _reconstruct(came_from: jax.Array, start: jax.Array, goal: jax.Array, found:
 
 def follow_route(route_dir: jax.Array, start: jax.Array, goal: jax.Array, cfg: EnvConfig,
                  max_steps: int):
-    """Walk `route_dir` from `start`; return (reached_goal, n_steps). Used by tests and the Follow
-    primitive to check a plan is executable. Stops on arrival or a broken (-1) route cell."""
+    """Walk `route_dir` from `start`; return (reached_goal, n_steps). Used by the
+    tests to check that a plan can really be walked. Stops on arrival or a broken (-1) route cell."""
     H, W = cfg.height, cfg.width
-    lo = jnp.array([0, 0]); hi = jnp.array([H - 1, W - 1])
+    lo = jnp.array([0, 0])
+    hi = jnp.array([H - 1, W - 1])
 
     def step(carry, _):
         pos, steps, done = carry

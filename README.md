@@ -1,114 +1,90 @@
 # GENESIS
 
-**Learning to select search algorithms under a joint compute + physical budget.**
+A robot is dropped into a map it has never seen, with one battery. Looking around, planning a route
+and walking all drain it. A small neural network, trained with PPO, decides at every step which of
+the three to do.
 
-GENESIS studies a resource-rational question: when a controller is given a *portfolio* of complete
-search algorithms (A\*, Dijkstra, greedy best-first) and a finite energy budget, does reinforcement
-learning teach it to **pick the right algorithm for each map** — cheap search when a rough answer
-suffices, expensive optimal search only when it pays off? It's the orchestration problem behind a
-routing engine ("which planner do I run for *this* query?"), studied in a fast, fully-controllable
-2D grid world.
+The robot already knows how to plan and walk. The network only learns **when** to do what.
 
-A PPO **controller** (it orchestrates search; it does not navigate) chooses among:
+> **Status (December 2026):** the environment, planners, training and measurements work. The research
+> question is being rethought, so there is no active experiment plan in this repository.
 
-| action | effect | cost |
+## The six actions
+
+| Action | What it does | Energy |
 |---|---|---|
-| **Plan-A\*** / **Plan-Dijkstra** / **Plan-Greedy** | run that algorithm over the known map (budget-capped) → store a route | energy = nodes expanded × `PLAN_UNIT` |
-| **Follow** | walk the stored route on the true grid; re-plan on a wall/terrain surprise | energy per step |
-| **Sense** | reveal a disc of the map (under fog) | flat |
-| **Idle** | wait | small "life-support" energy |
+| Plan-A\*, Plan-Dijkstra, Plan-Greedy | Search for a route on the part of the map known so far | 0.05 per cell expanded |
+| Follow | Walk up to 8 cells of the planned route | 1 per step; 8x on rough ground; more on cells already visited |
+| Sense | Reveal the area around the robot | 5 |
+| Idle | Nothing | Small |
 
-Maps are 128×128, procedurally generated (random / rooms / maze / trap "comb" families), with
-**weighted terrain** (rough patches cost more to walk) and an optional **fog of war**. Because the
-energy budget can't afford a full optimal search on every map, *the algorithm choice matters* — that
-is the whole experiment.
+Maps are random and always solvable: scattered walls, rooms, mazes, or "combs" full of dead ends.
+Planning assumes unknown cells are free, so a route can run into a wall nobody had seen. The robot
+then has to plan again.
 
-> This is **v2**. The original design (13 sub-algorithmic atoms + a PAIRED adversarial curriculum)
-> is preserved in the codebase and history but was superseded — see `CLAUDE.md` for the full arc and
-> the reasons for the redesign.
+## Getting started
 
-## Key finding (honest, and it is a negative)
-
-The central bet — that a controller under a compute+physical budget learns **which search algorithm
-to deploy per map** — was measured on 2026-08-18 and **does not hold**. The interesting part is that
-we can now say precisely why:
-
-- **The agent does not select, and it is right not to.** On the fog-off run the pre-registered test
-  `|corr(map roughness, Plan-A* usage)| > 0.3` comes back at **+0.109**. A\* (3.1%) and greedy (3.8%)
-  are used equally and both are marginal.
-- **There is almost nothing to select.** Deploying each algorithm alone under identical energy
-  accounting, the per-map oracle (Virtual Best Solver) beats the single best algorithm by only a few
-  percent. **Dijkstra wins 0% of maps** — with an admissible Manhattan heuristic and terrain costs
-  >= 1, A\* provably never expands more, so it is a dominated action. And the trained agent already
-  sits ~3 points below the ceiling of its own toolkit. The controller is not underperforming; the
-  instrument is blunt.
-- **Turning fog off was the mistake.** It bought +10 points of raw success and destroyed every
-  interesting behaviour. Under fog the same system buys information *adaptively* (Sense 6.5% on open
-  maps vs 27.6% on cluttered, corr +0.281) and re-plans continuously (10.4 plans/episode, 92% of
-  episodes); with fog off it collapses to plan-once-then-idle (**Idle 53.9%**, Sense 0%). We
-  optimised raw success and it walked us out of the regime worth studying.
-
-So the project's own measurements now point somewhere sharper than algorithm selection — which is
-one-shot, full-information, and solved since SATzilla (2008). The live question is **embodied
-metareasoning**: when thinking and moving draw on *one* budget under partial observability, the right
-amount of compute *changes mid-episode* as sensing reveals structure. No fixed algorithm and no
-one-shot selector can do that, and two of the three required behaviours already emerged on their own.
-
-Everything above is reproducible from checkpoints via `genesis/experiments/` (see
-[`docs/RESUME.md`](docs/RESUME.md) and [`docs/Audit_and_Tier1_Plan_2026-08.md`](docs/Audit_and_Tier1_Plan_2026-08.md)).
-
-## Stack
-
-JAX (`jax[cuda12]`), Equinox, Optax, Distrax, chex — **no PyTorch/TF in the core loop**. Everything is
-JAX-native (jit + vmap, fixed-shape `lax.scan`), so the environment *and* the search algorithms batch
-across hundreds of parallel worlds on one GPU. Native Python 3.12 in a WSL2 (Ubuntu-24.04) venv.
-
-## Quick start
+Python 3.12. `requirements.lock.txt` pins the versions verified on the GPU (CUDA 12).
 
 ```bash
-source .venv/bin/activate                       # deps pinned in requirements.lock.txt
-JAX_PLATFORMS=cpu python -m pytest -q            # 125 tests (env, search kernel, portfolio, training)
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.lock.txt
 
-# train the v2 portfolio controller at 128x128 (fog off = the selection-learnable regime)
-GENESIS_SIZE=128 GENESIS_ENVS=32 GENESIS_UPD=2000 GENESIS_FOG=0 \
-XLA_PYTHON_CLIENT_PREALLOCATE=false python -m genesis.train_v2
+JAX_PLATFORMS=cpu python -m pytest                  # tests, a few minutes on CPU
 
-# watch it live in a browser (episode replays + per-algorithm usage; nothing saved to disk)
-python -m genesis.watch runs/v2_128_nofog/ckpt --fog       # -> http://localhost:8000
+GENESIS_SIZE=32 python -m genesis.train             # train; saved in runs/32
+python -m genesis.watch runs/32/ckpt --fog          # watch it at http://localhost:8000
+python -m genesis.experiments.headroom              # is there anything to win in this world?
 ```
 
-Run knobs are environment variables: `GENESIS_SIZE`, `GENESIS_ENVS`, `GENESIS_UPD`, `GENESIS_FOG`
-(`0` = off), `GENESIS_WARM=<ckpt>` (carry a trained agent into a changed environment), `GENESIS_TAG`.
-Training **checkpoints every eval and resumes** the same command after a crash; changing the
-environment config auto-starts fresh (a fingerprint guard).
+Run the same training command again to continue an interrupted run. All settings are listed at the
+top of `genesis/train.py`.
 
-## Repository layout
+## Where things are
 
 ```
 genesis/
-  config.py         EnvConfig — the static world definition (size, budget, terrain, fog, topologies)
-  generate.py       solvable-by-construction map generation (BFS flood-fill) + topology families
-  portfolio.py      the generic budget-capped best-first kernel (A*/Dijkstra/greedy, one scan)
-  portfolio_env.py  v2 environment: PortfolioState + Plan/Follow/Sense/Idle action space
-  train_v2.py       PPO training driver (resume, warm-start, metrics logging)
-  watch.py          live browser dashboard (episode replays + algorithm-usage analytics)
-  network/ppo/…     Equinox actor-critic, clipped PPO, GAE, running obs-normalizer, instrumentation
-  primitives.py, env.py, paired.py, …   the v1 system (13 atoms + PAIRED), kept for reference/ablation
-tests/              125 tests — solvability, search optimality vs BFS, budget accounting, training smokes
-docs/               RESUME.md (handoff), the design proposals, and the research roadmap
+  config.py      the settings of a world, and the world we train in
+  grid.py        shared constants
+  generate.py    random, always-solvable maps
+  search.py      A*, Dijkstra and greedy search with a limit on how much they may think
+  env.py         the environment: actions, energy, reward, what the network sees
+  network.py     the network
+  normalizer.py  keeps the network's inputs on a common scale
+  ppo.py         the learning algorithm
+  train.py       the training loop
+  runs.py        logs, checkpoints, continuing a run
+  render.py      drawing
+  watch.py       live dashboard in the browser
+  experiments/
+    baselines.py   fixed policies and the per-map oracle
+    headroom.py    how much could perfect choices save?
+tests/
 ```
 
-## Where to go next
+A good reading order is `config.py`, `env.py`, `search.py`, `train.py`.
 
-- **[`docs/RESUME.md`](docs/RESUME.md)** — one-page state + prioritized next actions (baselines & VBS,
-  multi-seed, the correlation measurement). Start here to continue the work.
-- **`CLAUDE.md`** — the full design brief, locked decisions, and the complete development history.
-- **[`docs/Portfolio_Redesign_Proposal_2026-07.md`](docs/Portfolio_Redesign_Proposal_2026-07.md)** —
-  the v2 design rationale and how "beats all algorithms" is measured (Virtual Best Solver).
+## What we have learned so far
 
-## Status
+Measured in August 2026 unless noted. The trained agents are single runs (one seed), so treat their numbers as
+indications.
 
-Environment, all v2 primitives, the search portfolio, PPO training (with resume/warm-start/live
-dashboard), and the v1 system are implemented and tested (**125 tests green**). The open scientific
-work is the measurement layer — per-algorithm baselines, the Virtual Best Solver oracle, and
-multi-seed headline runs — and confirming the fog-off selection result. See `docs/RESUME.md`.
+- **The network did not learn to choose between planners, because there was little to gain.** On 64x64
+  maps with fog, choosing the best planner for every map would save only about 5% over always using
+  the best single one (5.5% in August, 4.8% when measured again in December). Across 11 variations of the world the most was 11.3%, below the 20% bar set in
+  advance. Dijkstra was never the best choice.
+- **It did learn when to look.** With fog, on 128x128 maps, sensing made up 6.5% of its actions on
+  open maps and 27.6% on cluttered ones. Nobody programmed that.
+- **Fog matters.** Without it the network solved more maps (81.6% against 71.1%), but it planned once
+  and then idled for more than half of its actions.
+
+## Older versions
+
+Everything removed in the December 2026 cleanup (the 13-primitive agent, the PAIRED curriculum, the
+planner-choice analysis and the old design documents) is kept under the git tag `before-cleanup`:
+
+```bash
+git checkout before-cleanup
+```
+
+Checkpoints trained before the cleanup also need that tag.

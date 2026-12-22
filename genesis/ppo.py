@@ -1,10 +1,16 @@
-"""ppo.py — the PPO update: clipped surrogate + value loss + entropy bonus (Optax + Equinox).
+"""ppo.py - PPO: advantage estimation (GAE) and the clipped policy update (Optax + Equinox).
 
 Loss (per minibatch; advantages normalized):
     ratio   = exp(logp_new - logp_old)
     L_clip  = mean( min( ratio*A , clip(ratio, 1-eps, 1+eps)*A ) )      # policy gain (maximize)
     L_value = mean( (V_new - return)^2 )
     total   = -L_clip + vf_coef*0.5*L_value - ent_coef*entropy
+
+GAE turns a rollout into advantages, i.e. "how much better than expected was this action?". Going
+backwards in time:
+    delta_t  = r_t + gamma * V(s_{t+1}) * (1 - done_t) - V(s_t)
+    A_t      = delta_t + gamma * lam * (1 - done_t) * A_{t+1}
+    return_t = A_t + V(s_t)
 
 make_update returns a function that runs n_epochs over n_minibatches of shuffled data, applying an
 Optax step (global-norm clip -> Adam) each minibatch. Equinox convention: params = the array leaves
@@ -25,6 +31,8 @@ from jax import lax
 
 from genesis.normalizer import RunningNorm, normalize
 
+ILLEGAL = -1e9   # logit given to an action the robot cannot take
+
 
 @dataclass(frozen=True)
 class PPOConfig:
@@ -39,17 +47,28 @@ class PPOConfig:
     gae_lambda: float = 0.95
 
 
-class Batch(NamedTuple):
-    """Flattened rollout data (leading axis = T*N), the input to the PPO update (factored action)."""
+class Transition(NamedTuple):
+    """One step of every parallel world. After a rollout the leading axes are (T, N)."""
 
     obs: jax.Array
-    primitive: jax.Array  # chosen primitive id
-    direction: jax.Array  # chosen direction
-    log_prob: jax.Array   # logp_old = logp_prim + logp_dir (at action time)
-    value: jax.Array      # V_old (kept for value-clipping if added later)
+    action: jax.Array
+    log_prob: jax.Array   # log pi(action | obs) when it was chosen
+    value: jax.Array      # V(s) when it was chosen
+    reward: jax.Array
+    done: jax.Array
+    mask: jax.Array       # which actions were legal
+
+
+class Batch(NamedTuple):
+    """Flattened rollout data (leading axis T * N), the input to the PPO update."""
+
+    obs: jax.Array
+    action: jax.Array
+    log_prob: jax.Array
+    value: jax.Array
     advantage: jax.Array
-    ret: jax.Array        # GAE return target
-    prim_mask: jax.Array  # (N_PRIMITIVES,) legal-primitive mask at action time
+    ret: jax.Array        # the target for the critic
+    mask: jax.Array
 
 
 class Metrics(NamedTuple):
@@ -61,21 +80,36 @@ class Metrics(NamedTuple):
     clip_frac: jax.Array
 
 
+def compute_gae(transitions: Transition, last_value: jax.Array, gamma: float, lam: float):
+    """(T, N) rollout + value of the state after it -> (advantages, returns), both (T, N)."""
+
+    def body(carry, x):
+        gae, next_value = carry
+        value, reward, done = x
+        not_done = 1.0 - done.astype(jnp.float32)
+        delta = reward + gamma * next_value * not_done - value
+        gae = delta + gamma * lam * not_done * gae
+        return (gae, value), gae
+
+    init = (jnp.zeros_like(last_value), last_value)
+    xs = (transitions.value, transitions.reward, transitions.done)
+    _, advantages = lax.scan(body, init, xs, reverse=True)
+    return advantages, advantages + transitions.value
+
+
 def make_optimizer(ppo: PPOConfig, n_opt_steps: int | None = None) -> optax.GradientTransformation:
     """Global-norm gradient clipping followed by Adam. If `n_opt_steps` is given, the learning rate
-    is LINEARLY ANNEALED lr -> 0 over that many optimizer steps (n_updates·n_epochs·n_minibatches),
+    is LINEARLY ANNEALED lr -> 0 over that many optimizer steps (n_updates*n_epochs*n_minibatches),
     the standard PPO schedule; otherwise the lr is constant."""
     lr = ppo.lr if n_opt_steps is None else optax.linear_schedule(ppo.lr, 0.0, n_opt_steps)
     return optax.chain(optax.clip_by_global_norm(ppo.max_grad_norm), optax.adam(lr))
 
 
 def ppo_loss(net, batch: Batch, ppo: PPOConfig, norm: RunningNorm):
-    prim_logits, dir_logits, value = jax.vmap(net)(normalize(norm, batch.obs))
-    # re-apply the SAME budget mask used at action time so the ratio is consistent
-    prim_logits = jnp.where(batch.prim_mask, prim_logits, -1e9)
-    prim_dist = distrax.Categorical(logits=prim_logits)
-    dir_dist = distrax.Categorical(logits=dir_logits)
-    log_prob = prim_dist.log_prob(batch.primitive) + dir_dist.log_prob(batch.direction)
+    logits, value = jax.vmap(net)(normalize(norm, batch.obs))
+    # re-apply the SAME legal-action mask used at action time so the ratio is consistent
+    dist = distrax.Categorical(logits=jnp.where(batch.mask, logits, ILLEGAL))
+    log_prob = dist.log_prob(batch.action)
 
     # normalize advantages within the minibatch (stabilizes the policy gradient scale)
     adv = batch.advantage
@@ -87,10 +121,10 @@ def ppo_loss(net, batch: Batch, ppo: PPOConfig, norm: RunningNorm):
     pg_loss = -jnp.minimum(pg_unclipped, pg_clipped).mean()          # maximize gain -> minimize -gain
 
     # clipped value loss (PPO2): penalize the larger of raw / clipped-around-V_old squared error,
-    # so a single update can't move V too far — the value analogue of the policy trust region.
+    # so a single update can't move V too far - the value analogue of the policy trust region.
     v_clipped = batch.value + jnp.clip(value - batch.value, -ppo.clip_eps, ppo.clip_eps)
     v_loss = 0.5 * jnp.mean(jnp.maximum((value - batch.ret) ** 2, (v_clipped - batch.ret) ** 2))
-    entropy = (prim_dist.entropy() + dir_dist.entropy()).mean()      # factored policy: entropies add
+    entropy = dist.entropy().mean()
     total = pg_loss + ppo.vf_coef * v_loss - ppo.ent_coef * entropy
 
     # diagnostics (not differentiated): how far the policy moved, how often clipping bound

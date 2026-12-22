@@ -1,25 +1,28 @@
 [project]
 name = "genesis"
 version = "0.1.0"
-description = "GENESIS — search-algorithm-discovery via a PPO controller over 13 atomic primitives under a PAIRED adversarial curriculum (2D phase)."
+description = "A robot in an unknown map that looks, plans and walks on one battery: environment, planners and PPO controller in JAX."
+readme = "README.md"
 requires-python = ">=3.12"
-# Runtime deps are pinned in requirements.lock.txt and installed into .venv by setup_wsl.sh.
-# We intentionally do not re-declare them here to avoid drift with the locked, GPU-verified set.
+# Dependencies are pinned in requirements.lock.txt (the set verified on the GPU) and are not
+# repeated here, so the two lists cannot drift apart.
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["genesis"]
+packages = ["genesis", "genesis.experiments"]
 
 [tool.ruff]
 target-version = "py312"
-line-length = 100
+line-length = 120
 
 [tool.ruff.lint]
-# E/F = pyflakes+pycodestyle, I = import sorting, UP = pyupgrade, B = bugbear.
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+"genesis/watch.py" = ["E501"]   # the HTML page is one long string
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

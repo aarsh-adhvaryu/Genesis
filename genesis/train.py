@@ -1,10 +1,14 @@
-"""train.py — the watchable PPO slice. Run: `python -m genesis.train`.
+"""train.py - train the controller with PPO.   python -m genesis.train
 
-Loops rollout -> GAE -> PPO update on a small/easy env config and tracks a true success-rate via
-periodic GREEDY evaluation (full deterministic episodes to completion) — an unbiased signal we can
-WATCH climb (the CLAUDE.md "FIRST PRIORITY" milestone). Saves a learning curve + a final greedy
-trajectory to runs/. Per-update compute is a single eqx.filter_jit call; the outer loop stays in
-Python for logging/rendering.
+Settings are environment variables:
+    GENESIS_SIZE   side of the map        (default 32)
+    GENESIS_ENVS   parallel worlds        (default 64)
+    GENESIS_UPD    PPO updates            (default 300)
+    GENESIS_FOG    0 turns fog off        (default on)
+    GENESIS_TAG    name of the run        (default <size>, or <size>_nofog)
+    GENESIS_WARM   checkpoint to start from: keeps its weights, restarts the optimizer
+
+The run is saved to runs/<tag>/ at every evaluation. Running the same command again continues it.
 """
 
 from __future__ import annotations
@@ -12,177 +16,198 @@ from __future__ import annotations
 import os
 import time
 
+import distrax
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import lax
 
-from genesis.config import EnvConfig
-from genesis.env import obs as obs_fn
-from genesis.env import obs_size, reset
+from genesis.config import EnvConfig, make_env_config
+from genesis.env import N_ACTIONS, action_mask, obs, obs_size, reset, step
 from genesis.network import ActorCritic
 from genesis.normalizer import init_norm, normalize, update_norm
-from genesis.ppo import Batch, PPOConfig, make_optimizer, make_update
-from genesis.primitives import N_DIRECTIONS, N_PRIMITIVES, action_mask, step_primitive
-from genesis.rollout import collect_rollout, compute_gae
+from genesis.ppo import (
+    ILLEGAL,
+    Batch,
+    PPOConfig,
+    Transition,
+    compute_gae,
+    make_optimizer,
+    make_update,
+)
+from genesis.runs import (
+    RUNS_DIR,
+    RunLogger,
+    can_resume,
+    load_checkpoint,
+    load_resume,
+    save_checkpoint,
+    save_resume,
+)
 
-_NEG_INF = -1e9
+
+def _policy(net, state, cfg, norm):
+    """One world -> (distribution over legal actions, value)."""
+    logits, value = net(normalize(norm, obs(state, cfg)))
+    return distrax.Categorical(logits=jnp.where(action_mask(state, cfg), logits, ILLEGAL)), value
 
 
-def _greedy_action(net, state, cfg, norm):
-    """Deterministic factored action: masked-argmax primitive + argmax direction (normalized obs)."""
-    prim_logits, dir_logits, _ = net(normalize(norm, obs_fn(state, cfg)))
-    prim_logits = jnp.where(action_mask(state, cfg), prim_logits, _NEG_INF)
-    return jnp.argmax(prim_logits), jnp.argmax(dir_logits)
-
-RUNS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "runs")
+def greedy_action(net, state, cfg, norm):
+    """The controller's favourite legal action (used for evaluation and replays)."""
+    logits, _ = net(normalize(norm, obs(state, cfg)))
+    return jnp.argmax(jnp.where(action_mask(state, cfg), logits, ILLEGAL)).astype(jnp.int32)
 
 
-def make_train_step(env_cfg: EnvConfig, ppo_cfg: PPOConfig, horizon: int, optimizer):
-    """Build the jitted per-update step: rollout -> GAE -> flatten -> PPO update -> diagnostics."""
+def _reset_if_done(state, done, key, cfg):
+    fresh = reset(key, cfg)
+    return jax.tree_util.tree_map(lambda cur, new: jnp.where(done, new, cur), state, fresh)
+
+
+def collect_rollout(net, states, key, cfg, horizon, norm):
+    """Run every world for `horizon` steps, starting a new map whenever an episode ends.
+    Returns (transitions (T, N), final states, value of the final states)."""
+    n = states.step_count.shape[0]
+
+    def body(carry, _):
+        states, key = carry
+        key, k_act, k_reset = jax.random.split(key, 3)
+        o = jax.vmap(obs, in_axes=(0, None))(states, cfg)
+        dist, values = jax.vmap(_policy, in_axes=(None, 0, None, None))(net, states, cfg, norm)
+        actions = dist.sample(seed=k_act)
+        log_probs = dist.log_prob(actions)
+        masks = jax.vmap(action_mask, in_axes=(0, None))(states, cfg)
+        nxt, rewards, dones = jax.vmap(step, in_axes=(0, 0, None))(states, actions, cfg)
+        nxt = jax.vmap(_reset_if_done, in_axes=(0, 0, 0, None))(
+            nxt, dones, jax.random.split(k_reset, n), cfg)
+        return (nxt, key), Transition(o, actions, log_probs, values, rewards, dones, masks)
+
+    (final, _), transitions = lax.scan(body, (states, key), None, length=horizon)
+    final_obs = jax.vmap(obs, in_axes=(0, None))(final, cfg)
+    _, last_value = jax.vmap(net)(normalize(norm, final_obs))
+    return transitions, final, last_value
+
+
+def make_train_step(cfg: EnvConfig, ppo_cfg: PPOConfig, horizon: int, optimizer):
+    """One compiled PPO iteration: collect experience, compute advantages, update the network."""
     update = make_update(optimizer, ppo_cfg)
+
+    def flat(x):
+        return x.reshape((x.shape[0] * x.shape[1],) + x.shape[2:])
 
     @eqx.filter_jit
     def train_step(net, opt_state, states, key, norm):
         key, k_roll, k_upd = jax.random.split(key, 3)
-        trans, final_states, last_value, _ = collect_rollout(
-            net, states, k_roll, env_cfg, horizon, norm)
-        # fold this rollout's RAW observations into the running normalizer BEFORE the PPO epochs
-        norm = update_norm(norm, trans.obs.reshape(-1, trans.obs.shape[-1]))
-        adv, ret = compute_gae(trans, last_value, ppo_cfg.gamma, ppo_cfg.gae_lambda)
-
-        flat = lambda x: x.reshape((x.shape[0] * x.shape[1],) + x.shape[2:])  # (T,N,..)->(T*N,..)
-        batch = Batch(
-            obs=flat(trans.obs), primitive=flat(trans.primitive), direction=flat(trans.direction),
-            log_prob=flat(trans.log_prob), value=flat(trans.value), advantage=flat(adv),
-            ret=flat(ret), prim_mask=flat(trans.prim_mask),
-        )
+        tr, final, last_value = collect_rollout(net, states, k_roll, cfg, horizon, norm)
+        norm = update_norm(norm, flat(tr.obs))
+        adv, ret = compute_gae(tr, last_value, ppo_cfg.gamma, ppo_cfg.gae_lambda)
+        batch = Batch(obs=flat(tr.obs), action=flat(tr.action), log_prob=flat(tr.log_prob),
+                      value=flat(tr.value), advantage=flat(adv), ret=flat(ret), mask=flat(tr.mask))
         net, opt_state, metrics = update(net, opt_state, batch, k_upd, norm)
-        diag = {"mean_step_reward": trans.reward.mean(), "entropy": metrics.entropy,
-                "approx_kl": metrics.approx_kl, "loss": metrics.loss}
-        return net, opt_state, final_states, key, norm, diag
+        diag = {"mean_reward": tr.reward.mean(), "entropy": metrics.entropy,
+                "approx_kl": metrics.approx_kl}
+        return net, opt_state, final, key, norm, diag
+
     return train_step
 
 
-def make_greedy_eval(env_cfg: EnvConfig, n_eval: int):
-    """Build a jitted unbiased success-rate evaluator: run n_eval greedy episodes to completion."""
+def make_greedy_eval(cfg: EnvConfig, n_eval: int):
+    """Compiled evaluation: share of `n_eval` new maps solved when always taking the best action."""
 
     @eqx.filter_jit
     def evaluate(net, key, norm):
-        states = jax.vmap(reset, in_axes=(0, None))(jax.random.split(key, n_eval), env_cfg)
-        solved0 = jax.vmap(lambda s: jnp.all(s.agent_pos == s.goal_pos))(states)  # degenerate starts
+        states = jax.vmap(reset, in_axes=(0, None))(jax.random.split(key, n_eval), cfg)
+        solved0 = jax.vmap(lambda s: jnp.all(s.agent_pos == s.goal_pos))(states)
 
         def body(carry, _):
-            states, done_mask, succ_mask = carry
-            prims, dirs = jax.vmap(_greedy_action, in_axes=(None, 0, None, None))(
-                net, states, env_cfg, norm)
-            states, reward, done = jax.vmap(step_primitive, in_axes=(0, 0, 0, None))(
-                states, prims, dirs, env_cfg)
-            newly_done = done & (~done_mask)
-            succ_mask = succ_mask | (newly_done & (reward > 0.0))       # count each episode once
-            done_mask = done_mask | done
-            return (states, done_mask, succ_mask), None
+            states, finished, solved = carry
+            actions = jax.vmap(greedy_action, in_axes=(None, 0, None, None))(net, states, cfg, norm)
+            states, reward, done = jax.vmap(step, in_axes=(0, 0, None))(states, actions, cfg)
+            solved = solved | (done & (~finished) & (reward > 0.0))
+            return (states, finished | done, solved), None
 
-        init = (states, solved0, solved0)
-        (_, _, succ_mask), _ = lax.scan(body, init, None, length=env_cfg.max_steps)
-        return succ_mask.mean()
+        (_, _, solved), _ = lax.scan(body, (states, solved0, solved0), None, length=cfg.max_steps)
+        return solved.mean()
+
     return evaluate
 
 
-def run_greedy_episode(net, env_cfg: EnvConfig, key, max_steps: int, norm):
-    """Roll a single deterministic (argmax) episode; return (final_state, n_steps, reached)."""
-    state = reset(key, env_cfg)
-    reached = bool(jnp.all(state.agent_pos == state.goal_pos))
-    steps = 0
-    for _ in range(max_steps):
-        if reached:
-            break
-        prim, direction = _greedy_action(net, state, env_cfg, norm)
-        state, reward, done = step_primitive(state, prim, direction, env_cfg)
-        steps += 1
-        if bool(done):
-            reached = bool(reward > 0.0)
-            break
-    return state, steps, reached
+def train(cfg: EnvConfig, ppo_cfg: PPOConfig | None = None, *, n_envs: int = 64, horizon: int = 32,
+          n_updates: int = 300, eval_every: int = 10, n_eval: int = 256, hidden: int = 128,
+          tag: str = "run", seed: int = 0, resume: bool = True, warm_start: str | None = None,
+          runs_dir: str = RUNS_DIR):
+    """Train a controller. Returns (net, norm, updates evaluated, success at each).
 
-
-def train_run(env_cfg: EnvConfig, ppo_cfg: PPOConfig = PPOConfig(), *, n_envs=256, horizon=32,
-              n_updates=300, eval_every=10, n_eval=512, hidden=128, anneal_lr=True, tag="slice", seed=0,
-              logger=None):
-    """Run the PPO loop on `env_cfg`; log greedy success; save runs/<tag>_curve.png + trajectory.
-
-    `logger` (optional, duck-typed) receives `.log(update, metrics_dict)` at each eval — used by
-    instrument.RunLogger for JSONL/wandb without coupling train.py to that module.
-    Returns (net, norm, hist_upd, hist_succ). Reusable across configs (slice, scaled, primitives, ...).
+    `resume` continues an interrupted run in the same world. `warm_start` is for a CHANGED world: it
+    keeps a checkpoint's weights and observation statistics but restarts everything else.
     """
-    os.makedirs(RUNS_DIR, exist_ok=True)
-    key = jax.random.PRNGKey(seed)
-    key, k_net, k_reset = jax.random.split(key, 3)
-    net = ActorCritic(obs_size(env_cfg), N_PRIMITIVES, N_DIRECTIONS, hidden=hidden, key=k_net)
-    norm = init_norm(obs_size(env_cfg))                       # running obs normalizer (carried + saved)
-    # linear LR anneal over every optimizer step across the whole run
-    n_opt_steps = n_updates * ppo_cfg.n_epochs * ppo_cfg.n_minibatches if anneal_lr else None
-    optimizer = make_optimizer(ppo_cfg, n_opt_steps)
+    ppo_cfg = ppo_cfg or PPOConfig()
+    base = os.path.join(runs_dir, tag)
+    ckpt_dir, resume_dir = os.path.join(base, "ckpt"), os.path.join(base, "resume")
+    os.makedirs(base, exist_ok=True)
+
+    key, k_net, k_reset = jax.random.split(jax.random.PRNGKey(seed), 3)
+    net = ActorCritic(obs_size(cfg), N_ACTIONS, hidden=hidden, key=k_net)
+    norm = init_norm(obs_size(cfg))
+    steps_per_update = ppo_cfg.n_epochs * ppo_cfg.n_minibatches
+    optimizer = make_optimizer(ppo_cfg, n_updates * steps_per_update)
     opt_state = optimizer.init(eqx.filter(net, eqx.is_array))
-    states = jax.vmap(reset, in_axes=(0, None))(jax.random.split(k_reset, n_envs), env_cfg)
+    states = jax.vmap(reset, in_axes=(0, None))(jax.random.split(k_reset, n_envs), cfg)
 
-    train_step = make_train_step(env_cfg, ppo_cfg, horizon, optimizer)
-    evaluate = make_greedy_eval(env_cfg, n_eval=n_eval)
+    start = 0
+    if resume and can_resume(resume_dir, cfg):
+        net, opt_state, norm, start, key = load_resume(resume_dir, net, opt_state)
+        print(f"continuing {base} from update {start} of {n_updates}", flush=True)
+    elif warm_start:
+        net, norm, meta, _ = load_checkpoint(warm_start)
+        if meta["obs_dim"] != obs_size(cfg):
+            raise ValueError(f"{warm_start} expects {meta['obs_dim']} inputs but this world gives "
+                             f"{obs_size(cfg)}, so its weights cannot be reused")
+        opt_state = optimizer.init(eqx.filter(net, eqx.is_array))
+        print(f"starting from the weights in {warm_start}", flush=True)
+    elif resume and os.path.isdir(resume_dir):
+        print(f"{base} holds a run from a different world; starting fresh", flush=True)
 
-    print(f"GENESIS PPO [{tag}] | env {env_cfg.height}x{env_cfg.width} | {n_envs} envs x T{horizon} "
-          f"| {n_updates} updates | device {jax.devices()[0].platform}")
-    print(f"{'upd':>4} | {'greedy success%':>15} | {'mean_r':>8} | {'entropy':>7} | {'kl':>7} | {'sec':>5}")
-    print("-" * 64)
+    train_step = make_train_step(cfg, ppo_cfg, horizon, optimizer)
+    evaluate = make_greedy_eval(cfg, n_eval)
+    logger = RunLogger(tag, {"tag": tag, "size": cfg.height, "n_envs": n_envs, "horizon": horizon,
+                             "n_updates": n_updates, "hidden": hidden, "base_lr": ppo_cfg.lr,
+                             "seed": seed}, runs_dir=runs_dir)
 
-    hist_upd, hist_succ = [], []
+    print(f"GENESIS [{tag}] {cfg.height}x{cfg.width} | {n_envs} worlds x {horizon} steps | "
+          f"{n_updates} updates | {jax.devices()[0].platform}")
+    print(f"{'upd':>5} | {'success %':>9} | {'reward':>8} | {'entropy':>7} | {'lr':>8} | {'sec':>6}")
+    updates, success = [], []
     t0 = time.perf_counter()
-    for i in range(1, n_updates + 1):
+    for i in range(start + 1, n_updates + 1):
         net, opt_state, states, key, norm, diag = train_step(net, opt_state, states, key, norm)
-        if i % eval_every == 0 or i == 1:
+        if i % eval_every == 0 or i == 1 or i == n_updates:
             key, k_eval = jax.random.split(key)
             succ = float(evaluate(net, k_eval, norm))
-            hist_upd.append(i); hist_succ.append(succ)
-            elapsed = time.perf_counter() - t0
-            print(f"{i:>4} | {succ*100:>14.1f}% | {float(diag['mean_step_reward']):>8.3f} | "
-                  f"{float(diag['entropy']):>7.3f} | {float(diag['approx_kl']):>7.4f} | "
-                  f"{elapsed:>5.1f}")
-            if logger is not None:
-                logger.log(i, {"greedy_success": succ, "mean_step_reward": diag["mean_step_reward"],
-                               "entropy": diag["entropy"], "approx_kl": diag["approx_kl"],
-                               "loss": diag["loss"], "sec": elapsed})
-
-    # --- learning curve (greedy success %) ---
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(figsize=(7, 4))
-    ax.plot(hist_upd, [s * 100 for s in hist_succ], "-o", color="#2ca02c", ms=3)
-    ax.set_xlabel("update"); ax.set_ylabel("greedy success %"); ax.set_ylim(0, 100)
-    ax.set_title(f"GENESIS PPO [{tag}] — learning curve"); ax.grid(alpha=0.3)
-    curve_path = os.path.join(RUNS_DIR, f"{tag}_curve.png")
-    fig.tight_layout(); fig.savefig(curve_path, dpi=110); plt.close(fig)
-
-    # --- a final greedy episode, with its path drawn ---
-    from genesis.render import save_grid
-    fstate, nsteps, reached = run_greedy_episode(
-        net, env_cfg, jax.random.PRNGKey(999), env_cfg.max_steps, norm)
-    traj_path = os.path.join(RUNS_DIR, f"{tag}_episode.png")
-    save_grid(fstate, traj_path, title=f"[{tag}] greedy: {'REACHED' if reached else 'failed'} in {nsteps} steps",
-              show_trail=True)
-
-    print("-" * 64)
-    print(f"greedy success%: start {hist_succ[0]*100:.1f} -> final {hist_succ[-1]*100:.1f}")
-    print(f"saved: {curve_path}  |  {traj_path}")
-    return net, norm, hist_upd, hist_succ
+            lr = ppo_cfg.lr * (1.0 - i / n_updates)      # same straight line down as make_optimizer
+            sec = time.perf_counter() - t0
+            updates.append(i)
+            success.append(succ)
+            print(f"{i:>5} | {succ * 100:>9.1f} | {float(diag['mean_reward']):>8.3f} | "
+                  f"{float(diag['entropy']):>7.3f} | {lr:>8.2e} | {sec:>6.1f}", flush=True)
+            logger.log(i, {"success": succ, **diag, "lr": lr, "sec": sec})
+            save_checkpoint(ckpt_dir, net, norm, cfg, hidden=hidden, seed=seed, update=i)
+            save_resume(resume_dir, net, opt_state, norm, i, key, cfg)
+    logger.close()
+    if success:
+        print(f"success: {success[0] * 100:.1f}% -> {success[-1] * 100:.1f}%   saved in {base}")
+    else:
+        print(f"nothing left to do: {base} already has {start} updates")
+    return net, norm, updates, success
 
 
 def main():
-    """The original watchable slice: small/easy 11x11 maps, fast visible learning."""
-    env_cfg = EnvConfig(
-        height=11, width=11, max_steps=50, r_goal=20.0, time_penalty=0.02, wall_density_max=0.10,
-        lambda_budget=0.02,   # == time_penalty: rewards reaching the goal with budget to spare (no idling farm)
-    )
-    train_run(env_cfg, n_updates=300, tag="slice")
+    size = int(os.environ.get("GENESIS_SIZE", 32))
+    fog = os.environ.get("GENESIS_FOG", "1") != "0"
+    train(make_env_config(size, fog=fog),
+          n_envs=int(os.environ.get("GENESIS_ENVS", 64)),
+          n_updates=int(os.environ.get("GENESIS_UPD", 300)),
+          tag=os.environ.get("GENESIS_TAG") or f"{size}{'' if fog else '_nofog'}",
+          warm_start=os.environ.get("GENESIS_WARM") or None)
 
 
 if __name__ == "__main__":

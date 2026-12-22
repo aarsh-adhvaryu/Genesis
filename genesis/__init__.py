@@ -1,1 +1,1 @@
-"""GENESIS — search-algorithm-discovery (2D phase). Stage 1: environment core."""
+"""GENESIS: a robot in an unknown map that looks, plans and walks on one battery."""

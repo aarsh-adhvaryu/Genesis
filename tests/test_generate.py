@@ -1,13 +1,5 @@
-"""Phase A.1 topology-generator tests.
-
-The headline invariant — solvable by construction — must hold for EVERY family, and is again
-checked with an INDEPENDENT plain-Python BFS so a bug in generate.py cannot mask itself.
-Structural tests pin each family's defining property:
-  rooms : wall lines exist and carry doors;
-  maze  : with braid=0 the free cells form a TREE (edges == vertices - 1, fully connected) —
-          the graph-theory definition of a perfect maze;
-  braid : converts dead ends into loops (dead ends drop, edges exceed the tree count).
-"""
+"""The map generator. The main promise, that every map can be solved, is checked for every family with
+an independent plain-Python BFS, so a bug in generate.py cannot hide itself."""
 
 import dataclasses
 from collections import deque
@@ -18,14 +10,17 @@ import numpy as np
 
 from genesis.config import EnvConfig
 from genesis.generate import (
+    TOPO_COMB,
     TOPO_MAZE,
     TOPO_RANDOM,
     TOPO_ROOMS,
     build_from_params,
     generate,
     make_gen_params,
+    reveal_disc,
     sample_gen_params,
 )
+from genesis.grid import DELTAS
 
 cfg = EnvConfig()
 H, W = cfg.height, cfg.width
@@ -96,7 +91,6 @@ def component_size_from(grid: np.ndarray, start) -> int:
 # --------------------------------------------------------------------------- solvability (all families)
 def test_solvable_by_construction_every_family():
     """For each family alone, the full production path (generate) yields BFS-solvable maps."""
-    from genesis.generate import TOPO_COMB
     for topo in (TOPO_RANDOM, TOPO_ROOMS, TOPO_MAZE, TOPO_COMB):
         cfg_f = dataclasses.replace(cfg, topologies=(topo,))
         n = 150
@@ -109,24 +103,24 @@ def test_solvable_by_construction_every_family():
         assert bad == [], f"family {topo}: {len(bad)} unsolvable maps, e.g. idx {bad[:5]}"
 
 
-def test_comb_family_defeats_pure_gradient_mostly():
-    """The comb topology exists to force composition: pure greedy should fail on MOST instances."""
-    import jax.numpy as jnp
-    from genesis.generate import TOPO_COMB, build_from_params, make_gen_params
-    from genesis.primitives import P5_GRADIENT, step_primitive
-    build = jax.jit(build_from_params, static_argnums=2)
+def test_comb_defeats_walking_straight_at_the_goal():
+    """Combs exist to punish always stepping closer to the goal: that should fail on most of them."""
     solved = 0
     for i in range(24):
-        s = build(jax.random.PRNGKey(i), make_gen_params(topology=TOPO_COMB, braid_p=0.0), cfg)
+        m = _build(jax.random.PRNGKey(i), make_gen_params(topology=TOPO_COMB, braid_p=0.0), cfg)
+        grid, pos, goal = np.asarray(m.grid), np.asarray(m.agent_pos), np.asarray(m.goal_pos)
         for _ in range(cfg.max_steps):
-            s, r, d = step_primitive(s, jnp.int32(P5_GRADIENT), jnp.int32(0), cfg)
-            if bool(d):
-                solved += bool(r > 0); break
-    assert solved <= 24 * 0.4, f"comb too easy for gradient ({solved}/24 solved) — not composition-forcing"
+            options = [pos + d for d in np.asarray(DELTAS) if grid[tuple(pos + d)] != 1]
+            best = min(options, key=lambda p: np.abs(p - goal).sum())
+            if np.abs(best - goal).sum() >= np.abs(pos - goal).sum():
+                break                                    # stuck: every open step leads away
+            pos = best
+        solved += bool((pos == goal).all())
+    assert solved <= 24 * 0.4, f"combs are too easy ({solved}/24 solved by walking straight)"
 
 
 def test_mixed_family_generate_borders_and_goal():
-    """DR over all 3 families keeps the base invariants: solid border, exactly one goal."""
+    """Across families: a solid border and exactly one goal."""
     states = _gen_batch(jax.random.split(jax.random.PRNGKey(11), 120), cfg)
     g = np.asarray(states.grid)
     assert (g[:, 0, :] == 1).all() and (g[:, -1, :] == 1).all()
@@ -161,7 +155,7 @@ def test_rooms_fully_connected_with_all_doors():
 
 # --------------------------------------------------------------------------- maze family
 def test_maze_is_perfect_without_braid():
-    """braid=0: free cells form a tree — connected AND edges == vertices - 1 (no loops)."""
+    """braid=0: free cells form a tree - connected AND edges == vertices - 1 (no loops)."""
     for seed in range(5):
         p = make_gen_params(topology=TOPO_MAZE, maze_bias=0.5, braid_p=0.0)
         s = _build(jax.random.PRNGKey(seed), p, cfg)
@@ -183,7 +177,7 @@ def test_braid_turns_dead_ends_into_loops():
 
 # --------------------------------------------------------------------------- sampling / determinism
 def test_topology_restriction_respected():
-    """cfg.topologies=(maze,) => every DR sample is the maze family (Exp C's holdout mechanism)."""
+    """cfg.topologies=(maze,) means only mazes are drawn (how a family is held out)."""
     cfg_m = dataclasses.replace(cfg, topologies=(TOPO_MAZE,))
     keys = jax.random.split(jax.random.PRNGKey(21), 64)
     ps = jax.jit(jax.vmap(sample_gen_params, in_axes=(0, None)), static_argnums=1)(keys, cfg_m)
@@ -191,7 +185,7 @@ def test_topology_restriction_respected():
 
 
 def test_topology_sampling_covers_all_families():
-    """With all families active, DR sampling actually produces each of them."""
+    """With several families active, each of them is really drawn."""
     keys = jax.random.split(jax.random.PRNGKey(22), 256)
     ps = jax.jit(jax.vmap(sample_gen_params, in_axes=(0, None)), static_argnums=1)(keys, cfg)
     assert set(np.unique(np.asarray(ps.topology))) == {0, 1, 2}
@@ -203,3 +197,24 @@ def test_build_from_params_deterministic():
     b = _build(jax.random.PRNGKey(42), p, cfg)
     assert (a.grid == b.grid).all()
     assert (a.agent_pos == b.agent_pos).all() and (a.goal_pos == b.goal_pos).all()
+
+
+# --------------------------------------------------------------------------- fog
+FOG = EnvConfig(height=11, width=11, fog_enabled=True, sensor_radius=1, burst_radius=3)
+
+
+def test_reveal_disc_is_a_square_and_keeps_what_was_known():
+    known = jnp.zeros((11, 11), bool).at[0, 0].set(True)
+    out = np.asarray(reveal_disc(known, jnp.array([5, 5]), 2, FOG))
+    assert out[7, 7] and out[3, 3] and not out[5, 8] and not out[8, 5]
+    assert out[0, 0] and out.sum() == 25 + 1
+
+
+def test_start_knowledge_with_and_without_fog():
+    m = jax.jit(generate, static_argnums=1)(jax.random.PRNGKey(0), FOG)
+    rows, cols = np.where(np.asarray(m.known))
+    ar, ac = np.asarray(m.agent_pos)
+    assert np.asarray(m.known)[ar, ac]
+    assert (np.maximum(abs(rows - ar), abs(cols - ac)) <= FOG.sensor_radius).all()
+    clear = dataclasses.replace(FOG, fog_enabled=False)
+    assert np.asarray(jax.jit(generate, static_argnums=1)(jax.random.PRNGKey(0), clear).known).all()
